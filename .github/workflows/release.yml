@@ -19,9 +19,19 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: taiki-e/upload-rust-binary-action@v1
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo install cross --locked
+      - run: cross build --release --bin uproot-rs --target ${{ matrix.target }}
+      - name: Package
+        run: |
+          mkdir -p dist
+          cp target/${{ matrix.target }}/release/uproot-rs dist/uproot-rs
+          tar -C dist -czf uproot-rs-${{ github.ref_name }}-${{ matrix.target }}.tar.gz uproot-rs
+      - name: Attach to release
+        uses: softprops/action-gh-release@v2
         with:
-          bin: uproot-rs
-          target: ${{ matrix.target }}
-          archive: $bin-$tag-$target
-          token: ${{ secrets.GITHUB_TOKEN }}
+          files: uproot-rs-*.tar.gz
+          prerelease: true
+          fail_on_unmatched_files: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
