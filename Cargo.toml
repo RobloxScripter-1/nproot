@@ -1,0 +1,16 @@
+[package]
+name = "uproot-rs"
+version = "0.1.0"
+edition = "2021"
+description = "Run guest programs against a layered root filesystem (experimental)"
+
+[dependencies]
+libc = "0.2"
+goblin = "0.8"
+
+[profile.release]
+opt-level = 2
+panic = "abort"
+
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder"] }
