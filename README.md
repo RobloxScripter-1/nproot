@@ -26,6 +26,11 @@ Options:
 - `--upper DIR` (alias `--rootfs`): writable layer, created if missing.
 - `--lower DIR`: read-only layer. Repeatable; earlier layers take precedence.
 
+Files from the base system must come from a lower layer. With `--upper` alone,
+only files you have written into the upper layer are visible. For a root with
+binaries such as `curl`, pass the root as `--lower`, for example
+`--upper ./up --lower ./root`.
+
 Writes go to the upper layer. Deleting a file that a lower layer provides
 records a whiteout marker in the upper layer.
 
