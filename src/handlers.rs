@@ -141,6 +141,17 @@ fn open_op(ctx: &mut Ctx, req: &SeccompNotif) -> SeccompNotifResp {
     }
 }
 
+/// Turn a tracee-relative path into an absolute guest path by joining it
+/// with the tracee's cwd, which lives inside the upper layer.
+fn guest_from_cwd(ctx: &Ctx, pid: u32, rel: &str) -> Option<String> {
+    let cwd = fs::read_link(format!("/proc/{}/cwd", pid)).ok()?;
+    let under = cwd.strip_prefix(&ctx.overlay.upper).ok()?;
+    let mut out = PathBuf::from("/");
+    out.push(under);
+    out.push(rel);
+    out.to_str().map(|s| s.to_string())
+}
+
 fn path_op(ctx: &mut Ctx, req: &SeccompNotif, a: [u64; 6], spec: Spec) -> SeccompNotifResp {
     let id = req.id;
     let nr = req.data.nr as i64;
@@ -152,7 +163,15 @@ fn path_op(ctx: &mut Ctx, req: &SeccompNotif, a: [u64; 6], spec: Spec) -> Seccom
         }
         match memory::read_string(req.pid, a[idx]) {
             Some(g) if g.starts_with('/') => found.push((idx, g)),
-            _ => return cont(id), // relative or unreadable: kernel decides
+            // Relative: resolve against the tracee cwd (always inside the
+            // upper layer) to an absolute guest path, then translate it the
+            // same way as an absolute path.
+            Some(rel) => match guest_from_cwd(ctx, req.pid, &rel) {
+                Some(g) => found.push((idx, g)),
+                None => return cont(id),
+            },
+            // Unreadable: let the kernel decide.
+            None => return cont(id),
         }
     }
     if found.is_empty() {
@@ -286,4 +305,3 @@ fn relative(from: &Path, to: &Path) -> PathBuf {
     }
     out
 }
-
