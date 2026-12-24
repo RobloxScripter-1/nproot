@@ -3,6 +3,7 @@
 //! Two modes:
 //!   --elf      load a static ELF in-process and trap its syscalls (int3/brk)
 //!   --seccomp  run the command under a seccomp user-notification supervisor
+//!   --ns       run in user+mount namespaces with overlayfs and chroot
 //!
 //! Both modes are EXPERIMENTAL and are not a security boundary yet. See README.
 
@@ -13,6 +14,7 @@ mod filter;
 mod handlers;
 mod loader;
 mod memory;
+mod ns;
 mod overlay;
 mod paths;
 mod syscall_dispatch;
@@ -44,12 +46,13 @@ const SECCOMP_SET_MODE_FILTER: u64 = 1;
 const SECCOMP_FILTER_FLAG_NEW_LISTENER: u64 = 1 << 3;
 
 fn usage() -> ! {
-    eprintln!("usage: uproot-rs [--elf|--seccomp] [--rootfs DIR] [--upper DIR] [--lower DIR]... -- CMD [ARGS...]");
+    eprintln!("usage: uproot-rs [--elf|--seccomp|--ns] [--rootfs DIR] [--upper DIR] [--lower DIR]... -- CMD [ARGS...]");
     std::process::exit(2);
 }
 
 struct Opts {
     elf: bool,
+    ns: bool,
     upper: PathBuf,
     lowers: Vec<PathBuf>,
     cmd: String,
@@ -58,6 +61,7 @@ struct Opts {
 
 fn parse_args(args: &[String]) -> Opts {
     let mut elf = false;
+    let mut ns = false;
     let mut upper: Option<PathBuf> = None;
     let mut lowers: Vec<PathBuf> = Vec::new();
     let mut cmd_start: Option<usize> = None;
@@ -66,7 +70,11 @@ fn parse_args(args: &[String]) -> Opts {
     while i < args.len() {
         match args[i].as_str() {
             "--elf" => elf = true,
-            "--seccomp" => elf = false,
+            "--seccomp" => {
+                elf = false;
+                ns = false;
+            }
+            "--ns" => ns = true,
             "--rootfs" | "--upper" => {
                 i += 1;
                 if i >= args.len() {
@@ -101,6 +109,7 @@ fn parse_args(args: &[String]) -> Opts {
 
     Opts {
         elf,
+        ns,
         upper: upper.unwrap_or_else(|| PathBuf::from("rootfs")),
         lowers,
         cmd: args[start].clone(),
@@ -153,7 +162,9 @@ fn main() {
         }
     }
 
-    if o.elf {
+    if o.ns {
+        ns::run(&o.cmd_args, &upper, &lowers);
+    } else if o.elf {
         run_elf_mode(&o.cmd, &o.cmd_args, upper, lowers);
     } else {
         run_seccomp_mode(&o.cmd, &o.cmd_args, upper, lowers);
@@ -248,7 +259,7 @@ fn run_seccomp_mode(cmd: &str, cmd_args: &[String], upper: PathBuf, lowers: Vec<
         std::process::exit(1);
     }
     if pid == 0 {
-        unsafe { child_seccomp(&prog[..], sv, &upper, cmd, cmd_args) };
+        unsafe { child_seccomp(&prog[..], sv, &upper, &lowers, cmd, cmd_args) };
     }
 
     unsafe { libc::close(sv[1]) };
@@ -275,15 +286,86 @@ fn run_seccomp_mode(cmd: &str, cmd_args: &[String], upper: PathBuf, lowers: Vec<
     std::process::exit(exit_code(status));
 }
 
+/// Find a guest file: upper layer first, then each lower layer.
+fn find_guest(guest: &str, upper: &Path, lowers: &[PathBuf]) -> Option<PathBuf> {
+    let rel = guest.trim_start_matches('/');
+    std::iter::once(upper.join(rel))
+        .chain(lowers.iter().map(|l| l.join(rel)))
+        .find(|p| std::fs::symlink_metadata(p).is_ok())
+}
+
+/// Resolve symlinks through the guest layers (upper first, then lowers), so an
+/// absolute link target like /bin/busybox refers to the guest file, not the
+/// host's. Returns the final guest-absolute path.
+fn guest_realpath(guest: &str, upper: &Path, lowers: &[PathBuf]) -> Option<String> {
+    let mut cur = guest.to_string();
+    for _ in 0..40 {
+        let host = find_guest(&cur, upper, lowers)?;
+        let md = std::fs::symlink_metadata(&host).ok()?;
+        if !md.file_type().is_symlink() {
+            return Some(cur);
+        }
+        let target = std::fs::read_link(&host).ok()?;
+        let target = target.to_str()?.to_string();
+        cur = if target.starts_with('/') {
+            target
+        } else {
+            let parent = Path::new(&cur).parent().unwrap_or(Path::new("/"));
+            parent.join(target).to_str()?.to_string()
+        };
+    }
+    None
+}
+
+/// For a dynamically linked guest program whose ELF interpreter (for example
+/// /lib/ld-musl-x86_64.so.1) is missing on the host but present in the guest
+/// root, return argv that runs the interpreter with the program as its first
+/// argument. Returns None when the kernel can load the program directly.
+///
+/// A program reached through a symlink to busybox is run as `busybox <name>`,
+/// so the applet still dispatches (ld.so cannot pass a custom argv[0]).
+fn guest_interp_argv(
+    cmd_args: &[String],
+    upper: &Path,
+    lowers: &[PathBuf],
+) -> Option<Vec<String>> {
+    let prog = cmd_args.first()?;
+    let real = guest_realpath(prog, upper, lowers)?;
+    let host_prog = find_guest(&real, upper, lowers)?;
+    let bytes = std::fs::read(&host_prog).ok()?;
+    let elf = goblin::elf::Elf::parse(&bytes).ok()?;
+    let interp = elf.interpreter?;
+
+    if Path::new(interp).exists() {
+        return None; // the kernel finds it on the host
+    }
+    find_guest(interp, upper, lowers)?;
+
+    let mut argv = vec![interp.to_string(), real.clone()];
+    let base = |p: &str| Path::new(p).file_name().map(|n| n.to_string_lossy().into_owned());
+    if base(&real).as_deref() == Some("busybox") && base(prog) != base(&real) {
+        if let Some(name) = base(prog) {
+            argv.push(name);
+        }
+    }
+    argv.extend(cmd_args.iter().skip(1).cloned());
+    Some(argv)
+}
+
 /// Child side of seccomp mode. Never returns.
 unsafe fn child_seccomp(
     prog: &[libc::sock_filter],
     sv: [i32; 2],
     upper: &Path,
-    cmd: &str,
+    lowers: &[PathBuf],
+    _cmd: &str,
     cmd_args: &[String],
 ) -> ! {
     libc::close(sv[0]);
+
+    // Work out the exec target before the filter is installed, while host
+    // file reads are still ordinary.
+    let interp_argv = guest_interp_argv(cmd_args, upper, lowers);
 
     // chdir BEFORE the filter is installed. Afterwards this call would be
     // intercepted and the host path would be misread as a guest path.
@@ -318,8 +400,11 @@ unsafe fn child_seccomp(
     }
     libc::close(sv[1]);
 
-    let ccmd = CString::new(cmd).unwrap_or_default();
-    let cargs: Vec<CString> = cmd_args
+    // Normally exec the program itself. If its ELF interpreter exists only in
+    // the guest root, exec that interpreter with the program as its argument.
+    let argv: Vec<String> = interp_argv.unwrap_or_else(|| cmd_args.to_vec());
+    let ccmd = CString::new(argv[0].as_str()).unwrap_or_default();
+    let cargs: Vec<CString> = argv
         .iter()
         .map(|s| CString::new(s.as_str()).unwrap_or_default())
         .collect();
@@ -327,7 +412,7 @@ unsafe fn child_seccomp(
     ptrs.push(std::ptr::null());
 
     libc::execvp(ccmd.as_ptr(), ptrs.as_ptr());
-    eprintln!("exec {}: {}", cmd, std::io::Error::last_os_error());
+    eprintln!("exec {}: {}", cmd_args[0], std::io::Error::last_os_error());
     libc::_exit(127);
 }
 
