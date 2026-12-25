@@ -11,7 +11,7 @@ DEST="${UPROOT_DIR:-$HOME/.local/bin}"
 
 fail() { echo "install.sh: $*" >&2; exit 1; }
 
-for tool in curl tar grep sed install; do
+for tool in curl tar grep sed install sort; do
   command -v "$tool" >/dev/null 2>&1 || fail "missing required tool: $tool"
 done
 
@@ -23,16 +23,29 @@ esac
 
 [ "$(uname -s)" = "Linux" ] || fail "uproot-rs runs on Linux only"
 
-# Newest tag from the tags page. The GitHub API is avoided because its
-# unauthenticated limit (60 requests/hour per IP) is easy to hit. Tags are
-# listed newest first, and prereleases are included.
-tag=$(curl -fsSL "https://github.com/$REPO/tags" \
+# Release tags, highest version first. Tags come from the tags page, because
+# the GitHub API is rate limited for unauthenticated requests.
+tags=$(curl -fsSL "https://github.com/$REPO/tags" \
   | grep -o "/$REPO/releases/tag/v[0-9][0-9.]*" \
-  | head -n 1 \
-  | sed 's|.*/tag/||') || true
-[ -n "$tag" ] || fail "could not find the latest release tag for $REPO"
+  | sed 's|.*/tag/||' \
+  | sort -u \
+  | sort -V -r) || true
+[ -n "$tags" ] || fail "could not list release tags for $REPO"
 
-url="https://github.com/$REPO/releases/download/$tag/uproot-rs-$tag-$arch-unknown-linux-musl.tar.gz"
+# Take the highest tag whose binary for this architecture exists. A tag whose
+# build failed or is still running is skipped, not installed.
+tag=""
+url=""
+for candidate in $tags; do
+  u="https://github.com/$REPO/releases/download/$candidate/uproot-rs-$candidate-$arch-unknown-linux-musl.tar.gz"
+  if curl -fsIL -o /dev/null "$u"; then
+    tag=$candidate
+    url=$u
+    break
+  fi
+done
+[ -n "$tag" ] || fail "no $arch build found in any release of $REPO"
+echo "latest release with a $arch build: $tag"
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
