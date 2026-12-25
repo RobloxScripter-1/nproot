@@ -66,6 +66,22 @@ static const int g_argreg[6] = { REG_RDI, REG_RSI, REG_RDX, REG_R10, REG_R8, REG
 
 static const char *g_lower = NULL;
 static const char *g_upper = NULL;
+static int g_debug = 0;
+
+/* Debug output, enabled with UPROOT_DEBUG=1. */
+static void dbg_hex(const char *label, unsigned long v) {
+    char b[32];
+    int n = 0;
+    char t[16];
+    int k = 0;
+    do { t[k++] = "0123456789abcdef"[v & 15]; v >>= 4; } while (v && k < 16);
+    while (k) b[n++] = t[--k];
+    b[n] = 0;
+    u_put(label);
+    u_put("0x");
+    s_write(2, b, (size_t)n);
+    u_put("\n");
+}
 
 /* Build "<layer><guest>" into out. */
 static void join_layer(const char *layer, const char *guest, char *out, size_t n) {
@@ -240,8 +256,18 @@ static void do_exec(ucontext_t *uc, const char *gpath, char **argv, char **envp)
 
 static void on_sigsys(int sig, siginfo_t *si, void *ctx) {
     (void)sig;
-    if (si->si_code != SYS_SECCOMP) return;
     ucontext_t *uc = (ucontext_t *)ctx;
+    if (g_debug) {
+        u_put("uproot-c: SIGSYS si_code=");
+        dbg_hex("", (unsigned long)si->si_code);
+        dbg_hex("uproot-c:   syscall=", (unsigned long)si->si_syscall);
+#if defined(__x86_64__)
+        dbg_hex("uproot-c:   ip=", (unsigned long)uc->uc_mcontext.gregs[REG_RIP]);
+#else
+        dbg_hex("uproot-c:   pc=", (unsigned long)uc->uc_mcontext.pc);
+#endif
+    }
+    if (si->si_code != SYS_SECCOMP) return;
     char buf[1024];
     const char *p;
     long nr = si->si_syscall;
@@ -362,8 +388,18 @@ int uproot_c_run(const char *lower, const char *upper, char *const argv[], char 
     g_lower = lower;
     g_upper = upper;
     elfexec_root = lower;
+    g_debug = getenv("UPROOT_DEBUG") != NULL;
     if (install_handler() != 0) return -1;
+    if (g_debug) {
+        /* Confirm the handler is registered before the filter is installed. */
+        struct sigaction cur;
+        memset(&cur, 0, sizeof cur);
+        sigaction(SIGSYS, NULL, &cur);
+        dbg_hex("uproot-c: SIGSYS handler=", (unsigned long)(uintptr_t)cur.sa_sigaction);
+        dbg_hex("uproot-c: exempt page=", (unsigned long)(uintptr_t)uproot_sys_page);
+    }
     if (install_filter() != 0) return -1;
+    if (g_debug) u_put("uproot-c: seccomp filter installed\n");
 
     char real[512], host[1024];
     if (guest_realpath(argv[0], real, sizeof real, 1) != 0) return -1;
