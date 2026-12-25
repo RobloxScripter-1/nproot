@@ -35,36 +35,3 @@ jobs:
           fail_on_unmatched_files: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-  build-c:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: x86_64
-            zig: x86_64-linux-musl
-          - arch: aarch64
-            zig: aarch64-linux-musl
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: mlugg/setup-zig@v1
-        with:
-          version: 0.13.0
-      - name: Build uproot-c (static musl)
-        run: |
-          zig cc -O2 -Wall -Wextra -std=gnu11 -target ${{ matrix.zig }} \
-            -o uproot-c csrc/*.c
-      - name: Package
-        run: |
-          mkdir -p dist
-          cp uproot-c dist/uproot-c
-          tar -C dist -czf uproot-c-${{ github.ref_name }}-${{ matrix.arch }}-unknown-linux-musl.tar.gz uproot-c
-      - name: Attach to release
-        uses: softprops/action-gh-release@v2
-        with:
-          files: uproot-c-*.tar.gz
-          prerelease: true
-          fail_on_unmatched_files: true
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
