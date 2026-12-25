@@ -1,6 +1,6 @@
 #!/bin/sh
-# Install the newest stable uproot-rs release for this machine, plus uproot-c
-# when the release has it.
+# Install the newest stable uproot-rs release for this machine. The C runtime
+# is built into uproot-rs, so there is one binary to install.
 #
 #   curl -fsSL https://raw.githubusercontent.com/RobloxScripter-1/nproot/main/install.sh | sh
 #
@@ -61,17 +61,6 @@ tar xzf "$tmp/uproot.tar.gz" -C "$tmp" || fail "unpack failed"
 mkdir -p "$DEST"
 install -m 755 "$tmp/uproot-rs" "$DEST/uproot-rs"
 echo "installed $DEST/uproot-rs"
-
-# uproot-c is optional: install it when this release has it.
-c_url="https://github.com/$REPO/releases/download/$tag/uproot-c-$tag-$arch-unknown-linux-musl.tar.gz"
-if curl -fsSL "$c_url" -o "$tmp/uproot-c.tar.gz" 2>/dev/null \
-   && tar xzf "$tmp/uproot-c.tar.gz" -C "$tmp" 2>/dev/null \
-   && [ -f "$tmp/uproot-c" ]; then
-  install -m 755 "$tmp/uproot-c" "$DEST/uproot-c"
-  echo "installed $DEST/uproot-c"
-else
-  echo "note: this release has no uproot-c build for $arch"
-fi
 
 case ":$PATH:" in
   *":$DEST:"*) ;;
