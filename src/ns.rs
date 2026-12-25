@@ -142,3 +142,23 @@ pub fn run(argv: &[String], upper: &Path, lowers: &[PathBuf]) -> ! {
     eprintln!("exec {}: {}", argv[0], std::io::Error::last_os_error());
     std::process::exit(127);
 }
+
+/// True when this process can create user and mount namespaces. The check runs
+/// in a forked child so the caller's own namespaces are untouched.
+/// UPROOT_FORCE_SECCOMP=1 reports false, for testing the fallback.
+pub fn available() -> bool {
+    if std::env::var_os("UPROOT_FORCE_SECCOMP").is_some() {
+        return false;
+    }
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return false;
+    }
+    if pid == 0 {
+        let ok = unsafe { libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS) } == 0;
+        unsafe { libc::_exit(if ok { 0 } else { 1 }) };
+    }
+    let mut status: i32 = 0;
+    unsafe { libc::waitpid(pid, &mut status, 0) };
+    libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0
+}

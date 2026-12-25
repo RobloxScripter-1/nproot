@@ -196,7 +196,15 @@ fn main() {
         }
     }
 
-    if o.ns {
+    // --image prefers namespace mode. Where user namespaces are unavailable
+    // (for example Termux on Android), it falls back to seccomp mode.
+    let use_ns = o.ns && !(o.image.is_some() && !ns::available());
+    if o.ns && !use_ns {
+        eprintln!("uproot-rs: user namespaces unavailable; using seccomp mode");
+        eprintln!("uproot-rs: programs started from the shell may not run in this mode");
+    }
+
+    if use_ns {
         ns::run(&o.cmd_args, &upper, &lowers);
     } else if o.elf {
         run_elf_mode(&o.cmd, &o.cmd_args, upper, lowers);
