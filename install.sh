@@ -1,9 +1,11 @@
 #!/bin/sh
-# Install the newest uproot-rs release for this machine.
+# Install the newest stable uproot-rs release for this machine, plus uproot-c
+# when the release has it.
 #
 #   curl -fsSL https://raw.githubusercontent.com/RobloxScripter-1/nproot/main/install.sh | sh
 #
-# Installs to ~/.local/bin/uproot-rs unless UPROOT_DIR is set.
+# Installs to ~/.local/bin unless UPROOT_DIR is set. Tags containing "beta"
+# are never installed.
 set -eu
 
 REPO="RobloxScripter-1/nproot"
@@ -23,16 +25,17 @@ esac
 
 [ "$(uname -s)" = "Linux" ] || fail "uproot-rs runs on Linux only"
 
-# Release tags, highest version first. Tags come from the tags page, because
-# the GitHub API is rate limited for unauthenticated requests.
+# Stable release tags, highest version first. Tags come from the tags page,
+# because the GitHub API is rate limited for unauthenticated requests.
 tags=$(curl -fsSL "https://github.com/$REPO/tags" \
-  | grep -o "/$REPO/releases/tag/v[0-9][0-9.]*" \
+  | grep -o "/$REPO/releases/tag/v[^\"<]*" \
   | sed 's|.*/tag/||' \
+  | grep -v -i beta \
   | sort -u \
   | sort -V -r) || true
 [ -n "$tags" ] || fail "could not list release tags for $REPO"
 
-# Take the highest tag whose binary for this architecture exists. A tag whose
+# Highest tag that has a uproot-rs build for this architecture. A tag whose
 # build failed or is still running is skipped, not installed.
 tag=""
 url=""
@@ -44,8 +47,8 @@ for candidate in $tags; do
     break
   fi
 done
-[ -n "$tag" ] || fail "no $arch build found in any release of $REPO"
-echo "latest release with a $arch build: $tag"
+[ -n "$tag" ] || fail "no stable $arch build found in any release of $REPO"
+echo "latest stable release with a $arch build: $tag"
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -58,6 +61,17 @@ tar xzf "$tmp/uproot.tar.gz" -C "$tmp" || fail "unpack failed"
 mkdir -p "$DEST"
 install -m 755 "$tmp/uproot-rs" "$DEST/uproot-rs"
 echo "installed $DEST/uproot-rs"
+
+# uproot-c is optional: install it when this release has it.
+c_url="https://github.com/$REPO/releases/download/$tag/uproot-c-$tag-$arch-unknown-linux-musl.tar.gz"
+if curl -fsSL "$c_url" -o "$tmp/uproot-c.tar.gz" 2>/dev/null \
+   && tar xzf "$tmp/uproot-c.tar.gz" -C "$tmp" 2>/dev/null \
+   && [ -f "$tmp/uproot-c" ]; then
+  install -m 755 "$tmp/uproot-c" "$DEST/uproot-c"
+  echo "installed $DEST/uproot-c"
+else
+  echo "note: this release has no uproot-c build for $arch"
+fi
 
 case ":$PATH:" in
   *":$DEST:"*) ;;
