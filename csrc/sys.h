@@ -19,6 +19,9 @@ long s_munmap(void *addr, size_t len);
 long s_newfstatat(int dfd, const char *path, struct stat *st, int flags);
 long s_readlinkat(int dfd, const char *path, char *buf, size_t n);
 long s_write(int fd, const void *buf, size_t n);
+long s_pwrite(int fd, const void *buf, size_t n, long off);
+long s_mkdirat(int dfd, const char *path, int mode);
+long s_read(int fd, void *buf, size_t n);
 long s_rt_sigaction(int sig, const void *act, void *oact, size_t setsz);
 void s_exit(int code) __attribute__((noreturn));
 

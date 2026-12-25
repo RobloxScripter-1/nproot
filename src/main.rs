@@ -10,6 +10,7 @@
 #![allow(dead_code)]
 
 mod addfd;
+mod cruntime;
 mod filter;
 mod handlers;
 mod image;
@@ -197,11 +198,16 @@ fn main() {
     }
 
     // --image prefers namespace mode. Where user namespaces are unavailable
-    // (for example Termux on Android), it falls back to seccomp mode.
+    // (for example Termux on Android), it falls back to the uproot-c runtime,
+    // which runs dynamic programs in place.
     let use_ns = o.ns && !(o.image.is_some() && !ns::available());
     if o.ns && !use_ns {
-        eprintln!("uproot-rs: user namespaces unavailable; using seccomp mode");
-        eprintln!("uproot-rs: programs started from the shell may not run in this mode");
+        eprintln!("uproot-rs: user namespaces unavailable; using the uproot-c runtime");
+        if let Some(root) = lowers.first() {
+            cruntime::run(root, &upper, &o.cmd_args);
+        }
+        eprintln!("uproot-rs: --image needs a lower layer");
+        std::process::exit(1);
     }
 
     if use_ns {

@@ -1,10 +1,12 @@
-extern char **environ;
 /* uproot-c: in-process runtime with in-place execve via SIGSYS.
  *
- * The seccomp filter traps path syscalls and execve/execveat. Their handlers
- * run on an alternate stack and emulate the call on the translated host path,
- * so the guest's own paths resolve inside ELFEXEC_ROOT. Syscalls issued from
- * the exempt page (sys.c) are not trapped, so the runtime never traps itself. */
+ * Layers: reads check the upper layer first, then the lower layer. Writes go
+ * to the upper layer; a regular file that exists only in the lower layer is
+ * copied up before it is opened for writing. Whiteouts (deletes) are not
+ * handled yet.
+ *
+ * Syscalls on the trap list are emulated in the SIGSYS handler on translated
+ * host paths. Syscalls issued from the exempt page (sys.c) are not trapped. */
 #define _GNU_SOURCE
 #include "elfexec.h"
 #include "sys.h"
@@ -28,6 +30,7 @@ extern char **environ;
 #endif
 #define AT_FDCWD_ (-100)
 #define AT_SYMLINK_NOFOLLOW_ 0x100
+#define O_WRITE_MASK (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND)
 
 #if defined(__x86_64__)
 #define NR_EXECVE      59
@@ -61,17 +64,35 @@ static const int g_argreg[6] = { REG_RDI, REG_RSI, REG_RDX, REG_R10, REG_R8, REG
 #error "uproot-c: unsupported architecture"
 #endif
 
-static const char *g_root = NULL;
+static const char *g_lower = NULL;
+static const char *g_upper = NULL;
 
-/* Resolve symlinks of a guest absolute path inside the root. Intermediate
+/* Build "<layer><guest>" into out. */
+static void join_layer(const char *layer, const char *guest, char *out, size_t n) {
+    u_copy(out, layer, n);
+    u_cat(out, guest, n);
+}
+
+/* Host path of a guest path: upper layer if it exists there, else lower. */
+static void layer_find(const char *guest, char *out, size_t n) {
+    char up[1024];
+    join_layer(g_upper, guest, up, sizeof up);
+    struct stat st;
+    if (s_newfstatat(AT_FDCWD_, up, &st, AT_SYMLINK_NOFOLLOW_) == 0) {
+        u_copy(out, up, n);
+        return;
+    }
+    join_layer(g_lower, guest, out, n);
+}
+
+/* Resolve symlinks of a guest absolute path inside the layers. Intermediate
  * components are always followed; the final one only when `follow_final`. */
 static int resolve_dirs(const char *guest, char *out, size_t n) {
     char cur[512];
     u_copy(cur, guest, sizeof cur);
     for (int depth = 0; depth < 40; depth++) {
         char host[1024];
-        u_copy(host, g_root, sizeof host);
-        u_cat(host, cur, sizeof host);
+        layer_find(cur, host, sizeof host);
         struct stat st;
         if (s_newfstatat(AT_FDCWD_, host, &st, AT_SYMLINK_NOFOLLOW_) != 0 || !S_ISLNK(st.st_mode)) {
             u_copy(out, cur, n);
@@ -97,7 +118,7 @@ static int resolve_dirs(const char *guest, char *out, size_t n) {
     return -1;
 }
 
-/* Guest absolute path -> guest-canonical path (symlinks resolved in root). */
+/* Guest absolute path -> guest-canonical path (symlinks resolved). */
 static int guest_realpath(const char *guest, char *out, size_t n, int follow_final) {
     if (guest[0] != '/') return -1;
     if (follow_final) return resolve_dirs(guest, out, n);
@@ -115,14 +136,59 @@ static int guest_realpath(const char *guest, char *out, size_t n, int follow_fin
     return 0;
 }
 
-/* Path to hand to the kernel: a translated host path for absolute guest paths,
- * or the original pointer for relative ones. NULL on error. */
-static const char *host_path(const char *p, int follow_final, char *buf, size_t n) {
+/* Create the parent directories of `guest` in the upper layer. */
+static void mkdirs_upper(const char *guest) {
+    char path[512];
+    u_copy(path, guest, sizeof path);
+    for (char *p = path + 1; *p; p++) {
+        if (*p != '/') continue;
+        *p = 0;
+        char host[1024];
+        join_layer(g_upper, path, host, sizeof host);
+        s_mkdirat(AT_FDCWD_, host, 0755);     /* EEXIST is fine */
+        *p = '/';
+    }
+}
+
+/* If `guest` is a regular file only in the lower layer, copy it to the upper
+ * layer so it can be written. */
+static void copy_up(const char *guest) {
+    char up[1024], low[1024];
+    join_layer(g_upper, guest, up, sizeof up);
+    struct stat st;
+    if (s_newfstatat(AT_FDCWD_, up, &st, AT_SYMLINK_NOFOLLOW_) == 0) return;
+    join_layer(g_lower, guest, low, sizeof low);
+    if (s_newfstatat(AT_FDCWD_, low, &st, AT_SYMLINK_NOFOLLOW_) != 0 || !S_ISREG(st.st_mode))
+        return;
+    long in = s_openat(AT_FDCWD_, low, O_RDONLY | O_CLOEXEC, 0);
+    if (in < 0) return;
+    mkdirs_upper(guest);
+    long out = s_openat(AT_FDCWD_, up, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, st.st_mode & 0777);
+    if (out < 0) { s_close((int)in); return; }
+    static char buf[65536];
+    long off = 0;
+    for (;;) {
+        long r = s_pread((int)in, buf, sizeof buf, off);
+        if (r <= 0) break;
+        s_pwrite((int)out, buf, (size_t)r, off);
+        off += r;
+    }
+    s_close((int)in);
+    s_close((int)out);
+}
+
+/* Host path for a guest path that the kernel will open or read. */
+static const char *host_path(const char *p, int follow_final, int write, char *buf, size_t n) {
     if (p[0] != '/') return p;
     char g[512];
     if (guest_realpath(p, g, sizeof g, follow_final) != 0) return NULL;
-    u_copy(buf, g_root, n);
-    u_cat(buf, g, n);
+    if (write) {
+        copy_up(g);
+        mkdirs_upper(g);
+        join_layer(g_upper, g, buf, n);
+    } else {
+        layer_find(g, buf, n);
+    }
     return buf;
 }
 
@@ -150,8 +216,7 @@ static void do_exec(ucontext_t *uc, const char *gpath, char **argv, char **envp)
     char real[512];
     if (guest_realpath(gpath, real, sizeof real, 1) != 0) { RET(uc) = -ENOENT; return; }
     char host[1024];
-    u_copy(host, g_root, sizeof host);
-    u_cat(host, real, sizeof host);
+    layer_find(real, host, sizeof host);
 
     elfexec_image_t img;
     if (elfexec_prepare(host, argv, envp, &img) < 0) { RET(uc) = -ENOEXEC; return; }
@@ -193,42 +258,46 @@ static void on_sigsys(int sig, siginfo_t *si, void *ctx) {
         do_exec(uc, PTR(1), (char **)(uintptr_t)ARG(uc, 2), (char **)(uintptr_t)ARG(uc, 3));
         return;
 #if defined(__x86_64__)
-    case NR_OPEN:
-        p = host_path(PTR(0), 1, buf, sizeof buf);
+    case NR_OPEN: {
+        int w = (ARG(uc, 1) & O_WRITE_MASK) != 0;
+        p = host_path(PTR(0), 1, w, buf, sizeof buf);
         FAIL_OR(p ? raw6(NR_OPEN, (long)p, ARG(uc, 1), ARG(uc, 2), 0, 0, 0) : -ENOENT);
         return;
+    }
     case NR_STAT:
-        p = host_path(PTR(0), 1, buf, sizeof buf);
+        p = host_path(PTR(0), 1, 0, buf, sizeof buf);
         FAIL_OR(p ? raw6(NR_NEWFSTATAT, AT_FDCWD_, (long)p, ARG(uc, 1), 0, 0, 0) : -ENOENT);
         return;
     case NR_LSTAT:
-        p = host_path(PTR(0), 0, buf, sizeof buf);
+        p = host_path(PTR(0), 0, 0, buf, sizeof buf);
         FAIL_OR(p ? raw6(NR_NEWFSTATAT, AT_FDCWD_, (long)p, ARG(uc, 1), AT_SYMLINK_NOFOLLOW_, 0, 0) : -ENOENT);
         return;
     case NR_ACCESS:
-        p = host_path(PTR(0), 1, buf, sizeof buf);
+        p = host_path(PTR(0), 1, 0, buf, sizeof buf);
         FAIL_OR(p ? raw6(NR_ACCESS, (long)p, ARG(uc, 1), 0, 0, 0, 0) : -ENOENT);
         return;
     case NR_READLINK:
-        p = host_path(PTR(0), 0, buf, sizeof buf);
+        p = host_path(PTR(0), 0, 0, buf, sizeof buf);
         FAIL_OR(p ? raw6(NR_READLINK, (long)p, ARG(uc, 1), ARG(uc, 2), 0, 0, 0) : -ENOENT);
         return;
 #endif
-    case NR_OPENAT:
-        p = host_path(PTR(1), 1, buf, sizeof buf);
+    case NR_OPENAT: {
+        int w = (ARG(uc, 2) & O_WRITE_MASK) != 0;
+        p = host_path(PTR(1), 1, w, buf, sizeof buf);
         FAIL_OR(p ? raw6(NR_OPENAT, ARG(uc, 0), (long)p, ARG(uc, 2), ARG(uc, 3), 0, 0) : -ENOENT);
         return;
+    }
     case NR_NEWFSTATAT:
-        p = host_path(PTR(1), !(ARG(uc, 3) & AT_SYMLINK_NOFOLLOW_), buf, sizeof buf);
+        p = host_path(PTR(1), !(ARG(uc, 3) & AT_SYMLINK_NOFOLLOW_), 0, buf, sizeof buf);
         FAIL_OR(p ? raw6(NR_NEWFSTATAT, ARG(uc, 0), (long)p, ARG(uc, 2), ARG(uc, 3), 0, 0) : -ENOENT);
         return;
     case NR_FACCESSAT:
     case 439:
-        p = host_path(PTR(1), 1, buf, sizeof buf);
+        p = host_path(PTR(1), 1, 0, buf, sizeof buf);
         FAIL_OR(p ? raw6(nr, ARG(uc, 0), (long)p, ARG(uc, 2), ARG(uc, 3), 0, 0) : -ENOENT);
         return;
     case NR_READLINKAT:
-        p = host_path(PTR(1), 0, buf, sizeof buf);
+        p = host_path(PTR(1), 0, 0, buf, sizeof buf);
         FAIL_OR(p ? raw6(NR_READLINKAT, ARG(uc, 0), (long)p, ARG(uc, 2), ARG(uc, 3), 0, 0) : -ENOENT);
         return;
     default:
@@ -284,19 +353,38 @@ static int install_handler(void) {
     return sigaction(SIGSYS, &sa, NULL);
 }
 
-int main(int argc, char **argv) {
-    if (argc < 2) { fprintf(stderr, "usage: ELFEXEC_ROOT=DIR %s GUEST_PROGRAM ARGS...\n", argv[0]); return 2; }
-    g_root = getenv("ELFEXEC_ROOT");
-    if (!g_root) { fprintf(stderr, "set ELFEXEC_ROOT\n"); return 2; }
-    elfexec_root = g_root;
-    if (install_handler() != 0) { perror("sigaction"); return 1; }
-    if (install_filter() != 0) { perror("seccomp"); return 1; }
+/* Entry point for the Rust binary (and the standalone build). Runs the guest
+ * program argv[0] (a guest path) with the rest of argv, under the layers
+ * `lower` (read-only base) and `upper` (writable). Does not return on success.
+ * Returns -1 if the runtime could not start. */
+int uproot_c_run(const char *lower, const char *upper, char *const argv[], char *const envp[]) {
+    if (!lower || !upper || !argv || !argv[0]) return -1;
+    g_lower = lower;
+    g_upper = upper;
+    elfexec_root = lower;
+    if (install_handler() != 0) return -1;
+    if (install_filter() != 0) return -1;
 
     char real[512], host[1024];
-    if (guest_realpath(argv[1], real, sizeof real, 1) != 0) { fprintf(stderr, "bad path\n"); return 1; }
-    u_copy(host, g_root, sizeof host);
-    u_cat(host, real, sizeof host);
+    if (guest_realpath(argv[0], real, sizeof real, 1) != 0) return -1;
+    layer_find(real, host, sizeof host);
     elfexec_image_t img;
-    if (elfexec_prepare(host, argv + 1, environ, &img) < 0) return 1;
+    if (elfexec_prepare(host, argv, envp, &img) < 0) return -1;
     elfexec_jump(&img);
+    return -1;   /* unreachable */
 }
+
+#ifdef UPROOT_C_STANDALONE
+extern char **environ;
+int main(int argc, char **argv) {
+    if (argc < 2) { fprintf(stderr, "usage: UPROOT_LOWER=DIR [UPROOT_UPPER=DIR] %s GUEST_PROGRAM ARGS...\n", argv[0]); return 2; }
+    const char *lower = getenv("UPROOT_LOWER");
+    const char *upper = getenv("UPROOT_UPPER");
+    if (!lower) { fprintf(stderr, "set UPROOT_LOWER\n"); return 2; }
+    if (!upper) upper = "/tmp/uproot-upper";
+    mkdir(upper, 0755);
+    int rc = uproot_c_run(lower, upper, argv + 1, environ);
+    fprintf(stderr, "uproot-c: could not start (%d)\n", rc);
+    return 1;
+}
+#endif
