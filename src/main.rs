@@ -12,6 +12,7 @@
 mod addfd;
 mod filter;
 mod handlers;
+mod image;
 mod loader;
 mod memory;
 mod ns;
@@ -46,13 +47,15 @@ const SECCOMP_SET_MODE_FILTER: u64 = 1;
 const SECCOMP_FILTER_FLAG_NEW_LISTENER: u64 = 1 << 3;
 
 fn usage() -> ! {
-    eprintln!("usage: uproot-rs [--elf|--seccomp|--ns] [--rootfs DIR] [--upper DIR] [--lower DIR]... -- CMD [ARGS...]");
+    eprintln!("usage: uproot-rs [--elf|--seccomp|--ns] [--upper DIR] [--lower DIR]... -- CMD [ARGS...]\n       uproot-rs --image FILE.tar.gz [--name LAYER] -- CMD [ARGS...]");
     std::process::exit(2);
 }
 
 struct Opts {
     elf: bool,
     ns: bool,
+    image: Option<PathBuf>,
+    name: String,
     upper: PathBuf,
     lowers: Vec<PathBuf>,
     cmd: String,
@@ -62,6 +65,8 @@ struct Opts {
 fn parse_args(args: &[String]) -> Opts {
     let mut elf = false;
     let mut ns = false;
+    let mut image: Option<PathBuf> = None;
+    let mut name = String::from("default");
     let mut upper: Option<PathBuf> = None;
     let mut lowers: Vec<PathBuf> = Vec::new();
     let mut cmd_start: Option<usize> = None;
@@ -75,6 +80,21 @@ fn parse_args(args: &[String]) -> Opts {
                 ns = false;
             }
             "--ns" => ns = true,
+            "--image" => {
+                i += 1;
+                if i >= args.len() {
+                    usage();
+                }
+                image = Some(PathBuf::from(&args[i]));
+                ns = true;
+            }
+            "--name" => {
+                i += 1;
+                if i >= args.len() {
+                    usage();
+                }
+                name = args[i].clone();
+            }
             "--rootfs" | "--upper" => {
                 i += 1;
                 if i >= args.len() {
@@ -110,6 +130,8 @@ fn parse_args(args: &[String]) -> Opts {
     Opts {
         elf,
         ns,
+        image,
+        name,
         upper: upper.unwrap_or_else(|| PathBuf::from("rootfs")),
         lowers,
         cmd: args[start].clone(),
@@ -135,16 +157,28 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let o = parse_args(&args);
 
-    if let Err(e) = std::fs::create_dir_all(&o.upper) {
-        eprintln!("cannot create rootfs {}: {}", o.upper.display(), e);
+    // --image picks the lower root and the per-name upper layer from the cache.
+    let (o_upper, o_lowers) = match &o.image {
+        Some(img) => match image::prepare(img, &o.name) {
+            Ok((root, upper)) => (upper, vec![root]),
+            Err(e) => {
+                eprintln!("uproot-rs: {}", e);
+                std::process::exit(1);
+            }
+        },
+        None => (o.upper.clone(), o.lowers.clone()),
+    };
+
+    if let Err(e) = std::fs::create_dir_all(&o_upper) {
+        eprintln!("cannot create rootfs {}: {}", o_upper.display(), e);
         std::process::exit(1);
     }
     // Canonical absolute path: the seccomp supervisor relies on the tracee cwd
     // always being inside this directory.
-    let upper = match std::fs::canonicalize(&o.upper) {
+    let upper = match std::fs::canonicalize(&o_upper) {
         Ok(p) => p,
         Err(e) => {
-            eprintln!("cannot resolve rootfs {}: {}", o.upper.display(), e);
+            eprintln!("cannot resolve rootfs {}: {}", o_upper.display(), e);
             std::process::exit(1);
         }
     };
@@ -152,7 +186,7 @@ fn main() {
     // Lower layers are resolved after the process chdirs into the upper layer,
     // so relative --lower paths must be made absolute first.
     let mut lowers = Vec::new();
-    for l in &o.lowers {
+    for l in &o_lowers {
         match std::fs::canonicalize(l) {
             Ok(p) => lowers.push(p),
             Err(e) => {

@@ -30,6 +30,16 @@ Options:
 - `--upper DIR` (alias `--rootfs`): writable layer, created if missing.
 - `--lower DIR`: read-only layer. Repeatable; earlier layers take precedence.
 
+### Quick start with a distro image
+
+    curl -fsSL https://raw.githubusercontent.com/RobloxScripter-1/nproot/main/install.sh | sh
+    uproot-rs --image alpine-minirootfs-3.25.1-aarch64.tar.gz -- /bin/sh
+
+`--image` unpacks the tarball into `~/.cache/uproot/<name>/` on first use, fixes
+BusyBox symlinks that tar stored as text files, and runs in namespace mode. The
+writable layer defaults to `layers/default`. Use `--name LAYER` for a separate
+writable layer; each name keeps its own changes.
+
 Namespace mode needs unprivileged user namespaces and overlayfs. It creates
 `<upper>.work` and `<upper>.merged` next to the upper directory. Inside, `/dev`
 is bound from the host and `/proc` is mounted (or bound from the host if a
@@ -87,6 +97,9 @@ These are documented rather than fixed. Several matter for security.
 - **Copy-up is whole-file.** Reading a large lower-layer file copies it up in
   seccomp mode.
 - **`--ns` shows the host `/proc`** when a fresh proc mount is refused.
+- **`--image` repairs only BusyBox symlinks.** A small text file whose content
+  is an absolute path ending in `busybox` is turned into a symlink. Other
+  flattened links are left as they are.
 
 ## License
 
