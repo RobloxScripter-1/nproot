@@ -1,5 +1,6 @@
-/* In-process ELF loader (x86_64 and aarch64). Syscalls go through sys.h, so
- * the loader is safe inside the SIGSYS handler. No malloc: buffers are static. */
+/* In-process ELF loader (x86_64 and aarch64). Syscalls go through sys.h
+ * wrappers, so the loader runs safely inside the SIGSYS handler. No malloc:
+ * buffers are static. Segments are mapped straight from the file. */
 #include "elfexec.h"
 #include "sys.h"
 #include <elf.h>
@@ -64,37 +65,49 @@ static int map_elf(const char *path, uint64_t *base_out, uint64_t *entry_out,
     }
     if (lo == UINT64_MAX) { s_close(fd); return -1; }
 
-    long mp = s_mmap(eh.e_type == ET_EXEC ? (void *)lo : NULL, hi - lo,
-                     PROT_READ | PROT_WRITE,
+    /* Reserve the whole span first; the segments are mapped over it. */
+    long mp = s_mmap(eh.e_type == ET_EXEC ? (void *)lo : NULL, hi - lo, PROT_NONE,
                      MAP_PRIVATE | MAP_ANONYMOUS | (eh.e_type == ET_EXEC ? MAP_FIXED : 0),
                      -1, 0);
     if (mp < 0 && mp > -4096) { s_close(fd); return -1; }
     uint8_t *map = (uint8_t *)mp;
     uint64_t base = (eh.e_type == ET_EXEC) ? 0 : (uint64_t)mp;
 
+    /* Map each PT_LOAD straight from the file (no executable anonymous copy).
+     * Bytes past p_filesz are zeroed; whole pages past the file are anonymous. */
     for (int i = 0; i < eh.e_phnum; i++) {
-        if (ph[i].p_type != PT_LOAD || ph[i].p_filesz == 0) continue;
-        if (read_full(fd, map + (ph[i].p_vaddr - lo), ph[i].p_filesz,
-                      (long)ph[i].p_offset) < 0) {
-            s_close(fd);
-            return -1;
-        }
-    }
-
-    /* Per-page protection: union of every segment covering the page. */
-    for (uint64_t pg = lo; pg < hi; pg += 0x1000) {
+        if (ph[i].p_type != PT_LOAD || ph[i].p_memsz == 0) continue;
         int prot = 0;
-        for (int i = 0; i < eh.e_phnum; i++) {
-            if (ph[i].p_type != PT_LOAD) continue;
-            uint64_t s = ph[i].p_vaddr & ~0xfffULL;
-            uint64_t e = (ph[i].p_vaddr + ph[i].p_memsz + 0xfffULL) & ~0xfffULL;
-            if (pg >= s && pg < e) {
-                if (ph[i].p_flags & PF_R) prot |= PROT_READ;
-                if (ph[i].p_flags & PF_W) prot |= PROT_WRITE;
-                if (ph[i].p_flags & PF_X) prot |= PROT_EXEC;
+        if (ph[i].p_flags & PF_R) prot |= PROT_READ;
+        if (ph[i].p_flags & PF_W) prot |= PROT_WRITE;
+        if (ph[i].p_flags & PF_X) prot |= PROT_EXEC;
+
+        uint64_t vpage = ph[i].p_vaddr & ~0xfffULL;
+        uint64_t delta = ph[i].p_vaddr - vpage;
+        uint64_t fpage = ph[i].p_offset & ~0xfffULL;
+        uint8_t *dst = map + (vpage - lo);
+
+        if (ph[i].p_filesz > 0) {
+            size_t flen = (size_t)((ph[i].p_filesz + delta + 0xfffULL) & ~0xfffULL);
+            long r = s_mmap(dst, flen, prot, MAP_PRIVATE | MAP_FIXED, fd, (long)fpage);
+            if (r < 0 && r > -4096) { s_close(fd); return -1; }
+            /* Zero the tail of the last file page past p_filesz (bss start). */
+            uint64_t tail_end = delta + ph[i].p_filesz;
+            uint64_t page_end = (tail_end + 0xfffULL) & ~0xfffULL;
+            if (page_end > tail_end && (prot & PROT_WRITE)) {
+                memset(dst + tail_end, 0, (size_t)(page_end - tail_end));
             }
         }
-        s_mprotect(map + (pg - lo), 0x1000, prot);
+        /* Bss pages wholly beyond the file contents. */
+        uint64_t anon_from = (ph[i].p_filesz > 0)
+            ? ((delta + ph[i].p_filesz + 0xfffULL) & ~0xfffULL)
+            : delta;
+        if (anon_from < delta + ph[i].p_memsz) {
+            uint64_t start = (ph[i].p_filesz > 0) ? anon_from : (delta & ~0xfffULL);
+            size_t alen = (size_t)(((delta + ph[i].p_memsz + 0xfffULL) & ~0xfffULL) - start);
+            long r = s_mmap(dst + start, alen, prot, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+            if (r < 0 && r > -4096) { s_close(fd); return -1; }
+        }
     }
 
     interp_out[0] = 0;
