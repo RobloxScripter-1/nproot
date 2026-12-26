@@ -22,8 +22,7 @@
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
-#include <linux/filter.h>
-#include <linux/seccomp.h>
+#include "../seccomp_compat.h"
 
 #if defined(__x86_64__)
 #define NR_OPENAT 257
@@ -227,8 +226,10 @@ static void supervise(int nfd, pid_t pid) {
     }
 }
 
-/* If the program's ELF interpreter exists only in the root, launch the
- * interpreter with the program as its argument. Returns the argv to use. */
+/* If the program's ELF interpreter exists in the root, launch the interpreter
+ * with the program as its argument, so the interpreter's file opens go through
+ * the supervisor. Returns the argv to use. The root's interpreter is always
+ * preferred over the host's: the guest's libc must match the guest's programs. */
 static char **launch_argv(char *const argv[], char *buf_argv[], size_t cap, char interp_out[512]) {
     interp_out[0] = 0;
     char host[1200];
@@ -248,10 +249,11 @@ static char **launch_argv(char *const argv[], char *buf_argv[], size_t cap, char
             interp_out[ph->p_filesz] = 0;
         }
     }
-    if (!interp_out[0] || access(interp_out, F_OK) == 0) return (char **)argv;  /* host has it */
+    if (!interp_out[0]) return (char **)argv;
     if (cap < 3) return (char **)argv;
     static char interp_host[1200];
     snprintf(interp_host, sizeof interp_host, "%s%s", g_root, interp_out);
+    if (access(interp_host, F_OK) != 0) return (char **)argv;
     int n = 0;
     buf_argv[n++] = interp_host;
     for (int i = 0; argv[i] && n < (int)cap - 1; i++) buf_argv[n++] = (char *)argv[i];

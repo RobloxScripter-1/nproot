@@ -6,6 +6,7 @@ fn main() {
     cc::Build::new()
         .files(["csrc/elfexec.c", "csrc/sys.c", "csrc/stage2.c", "csrc/supervisor/csup.c"])
         .include("csrc")
+        .include("csrc/compat")
         .std("gnu11")
         .opt_level(2)
         .warnings(true)
