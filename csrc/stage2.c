@@ -277,6 +277,12 @@ static void on_sigsys(int sig, siginfo_t *si, void *ctx) {
             RET(uc) = -ENOSYS;
             return;
         }
+#if defined(__x86_64__)
+        if (si->si_syscall == 158) {  /* arch_prctl: changes TLS, skip in trace */
+            RET(uc) = 0;
+            return;
+        }
+#endif
         RET(uc) = uproot_sys_raw((long)si->si_syscall, (long)ARG(uc, 0), (long)ARG(uc, 1),
                                  (long)ARG(uc, 2), (long)ARG(uc, 3), (long)ARG(uc, 4),
                                  (long)ARG(uc, 5));
@@ -379,7 +385,7 @@ static int install_filter(void) {
     }
     STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
     STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP);
-load:
+load: ;
 #undef STMT
 #undef JUMP
     struct sock_fprog prog = { .len = (unsigned short)i, .filter = f };
