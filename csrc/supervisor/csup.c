@@ -142,6 +142,9 @@ static void child(int sock, char *const argv[]) {
     if (nfd < 0) _exit(1);
     if (send_fd(sock, nfd) != 0) _exit(1);
     close(sock);
+    /* The host's preload (for example Termux's libtermux-exec-ld-preload.so)
+     * does not exist inside the root and would stop the guest's loader. */
+    unsetenv("LD_PRELOAD");
     execv(argv[0], argv);
     _exit(127);
 }
