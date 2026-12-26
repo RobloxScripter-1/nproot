@@ -6,7 +6,8 @@
  * execve from the guest is not handled (same limit as the Rust seccomp mode).
  *
  * Entry point: uproot_csup_run(). Build with -DUPROOT_CSUP_STANDALONE for a
- * test binary that reads UPROOT_LOWER and UPROOT_UPPER from the environment. */
+ * test binary that reads UPROOT_LOWER and UPROOT_UPPER from the environment.
+ * Set UPROOT_DEBUG=1 to trace the launch, each file request, and the exit. */
 #define _GNU_SOURCE
 #include <elf.h>
 #include <errno.h>
@@ -58,6 +59,9 @@
 
 static const char *g_root;
 static char g_upper[1024];
+static int g_debug;
+
+#define DBG(...) do { if (g_debug) fprintf(stderr, "uproot-csup: " __VA_ARGS__); } while (0)
 
 static int send_fd(int sock, int fd) {
     char c = 0; struct iovec iov = { &c, 1 };
@@ -179,12 +183,15 @@ static void supervise(int nfd, pid_t pid) {
                 }
                 if (nr == NR_OPENAT || nr == NR_NEWFSTATAT || nr == NR_FACCESSAT) {
                     if (read_child_str(req.pid, a[1], guest, sizeof guest) != 0 || guest[0] != '/') {
+                        DBG("nr=%ld pid=%u: cannot read guest path\n", nr, req.pid);
                         answer(nfd, &req, 0, -ENOENT);
                     } else {
                         host_of(guest, host, sizeof host);
+                        DBG("nr=%ld pid=%u guest=%s host=%s\n", nr, req.pid, guest, host);
                         if (nr == NR_OPENAT) {
                             int fd = open(host, (int)a[2] & ~O_CLOEXEC, (mode_t)a[3]);
                             if (fd < 0) {
+                                DBG("  open failed: %s\n", strerror(errno));
                                 answer(nfd, &req, 0, -errno);
                             } else {
                                 struct seccomp_notif_addfd add;
@@ -212,6 +219,7 @@ static void supervise(int nfd, pid_t pid) {
                         }
                     }
                 } else {
+                    DBG("nr=%ld pid=%u: not handled, continuing\n", nr, req.pid);
                     /* Not a trapped call: let the kernel run it. */
                     struct seccomp_notif_resp resp;
                     memset(&resp, 0, sizeof resp);
@@ -270,6 +278,7 @@ int uproot_csup_run(const char *lower, const char *upper, char *const argv[]) {
     snprintf(g_upper, sizeof g_upper, "%s", upper);
     mkdir(g_upper, 0755);
 
+    g_debug = getenv("UPROOT_DEBUG") != NULL;
     char *launch[64], interp[512];
     char *guest_argv[64];
     int gn = 0;
@@ -277,6 +286,8 @@ int uproot_csup_run(const char *lower, const char *upper, char *const argv[]) {
     guest_argv[gn] = NULL;
     char **use = launch_argv(guest_argv, launch, 64, interp);
     if (use == (char **)guest_argv) use = guest_argv;   /* no interpreter needed */
+    DBG("program=%s interp=%s\n", guest_argv[0], interp[0] ? interp : "(none)");
+    for (int i = 0; use[i]; i++) DBG("  launch argv[%d]=%s\n", i, use[i]);
 
     int sv[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return -1;
@@ -289,6 +300,8 @@ int uproot_csup_run(const char *lower, const char *upper, char *const argv[]) {
     supervise(nfd, pid);
     int st = 0;
     waitpid(pid, &st, 0);
+    if (WIFSIGNALED(st)) DBG("child killed by signal %d\n", WTERMSIG(st));
+    else DBG("child exited with status %d\n", WEXITSTATUS(st));
     return WIFEXITED(st) ? WEXITSTATUS(st) : 1;
 }
 
