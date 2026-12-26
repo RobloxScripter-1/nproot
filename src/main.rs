@@ -198,13 +198,13 @@ fn main() {
     }
 
     // --image prefers namespace mode. Where user namespaces are unavailable
-    // (for example Termux on Android), it falls back to the uproot-c runtime,
-    // which runs dynamic programs in place.
+    // (for example Termux on Android), it falls back to the C supervisor,
+    // which runs top-level programs under seccomp user notifications.
     let use_ns = o.ns && !(o.image.is_some() && !ns::available());
     if o.ns && !use_ns {
-        eprintln!("uproot-rs: user namespaces unavailable; using the uproot-c runtime");
+        eprintln!("uproot-rs: user namespaces unavailable; using the uproot-c supervisor");
         if let Some(root) = lowers.first() {
-            cruntime::run(root, &upper, &o.cmd_args);
+            cruntime::run_supervisor(root, &upper, &o.cmd_args);
         }
         eprintln!("uproot-rs: --image needs a lower layer");
         std::process::exit(1);

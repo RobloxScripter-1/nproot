@@ -4,7 +4,7 @@
 fn main() {
     println!("cargo:rerun-if-changed=csrc");
     cc::Build::new()
-        .files(["csrc/elfexec.c", "csrc/sys.c", "csrc/stage2.c"])
+        .files(["csrc/elfexec.c", "csrc/sys.c", "csrc/stage2.c", "csrc/supervisor/csup.c"])
         .include("csrc")
         .std("gnu11")
         .opt_level(2)

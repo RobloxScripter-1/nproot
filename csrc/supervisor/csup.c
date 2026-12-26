@@ -3,7 +3,10 @@
  * performs them on translated host paths under the root and answers.
  * The top-level program is launched through its ELF interpreter inside the
  * root, so the interpreter's own file opens are translated too. Nested
- * execve from the guest is not handled (same limit as the Rust seccomp mode). */
+ * execve from the guest is not handled (same limit as the Rust seccomp mode).
+ *
+ * Entry point: uproot_csup_run(). Build with -DUPROOT_CSUP_STANDALONE for a
+ * test binary that reads UPROOT_LOWER and UPROOT_UPPER from the environment. */
 #define _GNU_SOURCE
 #include <elf.h>
 #include <errno.h>
@@ -116,8 +119,6 @@ static void child(int sock, char *const argv[]) {
     size_t count = sizeof nrs / sizeof nrs[0];
     for (size_t k = 0; k < count; k++) {
         if (nrs[k] < 0) continue;
-        size_t to_notify = count * 0 + (size_t)0;   /* patched below */
-        (void)to_notify;
         f[n] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)nrs[k], 0, 0);
         n++;
     }
@@ -258,31 +259,44 @@ static char **launch_argv(char *const argv[], char *buf_argv[], size_t cap, char
     return buf_argv;
 }
 
-int main(int argc, char **argv) {
-    if (argc < 2) { fprintf(stderr, "usage: UPROOT_LOWER=DIR UPROOT_UPPER=DIR %s GUEST_PROGRAM ARGS...\n", argv[0]); return 2; }
-    g_root = getenv("UPROOT_LOWER");
-    const char *up = getenv("UPROOT_UPPER");
-    if (!g_root || !up) { fprintf(stderr, "set UPROOT_LOWER and UPROOT_UPPER\n"); return 2; }
-    snprintf(g_upper, sizeof g_upper, "%s", up);
+/* Entry point for uproot-rs and the standalone build. Runs guest argv[0]
+ * (a guest path) under the root `lower` with writes in `upper`. Returns the
+ * guest's exit status, or -1 if the supervisor could not start. */
+int uproot_csup_run(const char *lower, const char *upper, char *const argv[]) {
+    if (!lower || !upper || !argv || !argv[0]) return -1;
+    g_root = lower;
+    snprintf(g_upper, sizeof g_upper, "%s", upper);
     mkdir(g_upper, 0755);
 
     char *launch[64], interp[512];
     char *guest_argv[64];
     int gn = 0;
-    for (int i = 1; argv[i] && gn < 63; i++) guest_argv[gn++] = argv[i];
+    for (int i = 0; argv[i] && gn < 63; i++) guest_argv[gn++] = argv[i];
     guest_argv[gn] = NULL;
     char **use = launch_argv(guest_argv, launch, 64, interp);
     if (use == (char **)guest_argv) use = guest_argv;   /* no interpreter needed */
 
     int sv[2];
-    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return 1;
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return -1;
     pid_t pid = fork();
+    if (pid < 0) return -1;
     if (pid == 0) { close(sv[0]); child(sv[1], use); }
     close(sv[1]);
     int nfd = recv_fd(sv[0]);
-    if (nfd < 0) { fprintf(stderr, "no listener from child\n"); return 1; }
+    if (nfd < 0) { waitpid(pid, NULL, 0); return -1; }
     supervise(nfd, pid);
     int st = 0;
     waitpid(pid, &st, 0);
     return WIFEXITED(st) ? WEXITSTATUS(st) : 1;
 }
+
+#ifdef UPROOT_CSUP_STANDALONE
+int main(int argc, char **argv) {
+    if (argc < 2) { fprintf(stderr, "usage: UPROOT_LOWER=DIR UPROOT_UPPER=DIR %s GUEST_PROGRAM ARGS...\n", argv[0]); return 2; }
+    const char *lower = getenv("UPROOT_LOWER");
+    const char *upper = getenv("UPROOT_UPPER");
+    if (!lower || !upper) { fprintf(stderr, "set UPROOT_LOWER and UPROOT_UPPER\n"); return 2; }
+    int rc = uproot_csup_run(lower, upper, argv + 1);
+    return rc < 0 ? 1 : rc;
+}
+#endif
