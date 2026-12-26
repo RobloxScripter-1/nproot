@@ -67,6 +67,7 @@ static const int g_argreg[6] = { REG_RDI, REG_RSI, REG_RDX, REG_R10, REG_R8, REG
 static const char *g_lower = NULL;
 static const char *g_upper = NULL;
 static int g_debug = 0;
+static int g_trace = 0;
 
 /* Debug output, enabled with UPROOT_DEBUG=1. */
 static void dbg_hex(const char *label, unsigned long v) {
@@ -268,6 +269,19 @@ static void on_sigsys(int sig, siginfo_t *si, void *ctx) {
 #endif
     }
     if (si->si_code != SYS_SECCOMP) return;
+    if (g_trace) {
+        /* Log the syscall, then run it as-is so the guest keeps going. */
+        u_put("uproot-c: trace syscall=");
+        dbg_hex("", (unsigned long)si->si_syscall);
+        if (si->si_syscall == NR_EXECVE || si->si_syscall == NR_EXECVEAT) {
+            RET(uc) = -ENOSYS;
+            return;
+        }
+        RET(uc) = uproot_sys_raw((long)si->si_syscall, (long)ARG(uc, 0), (long)ARG(uc, 1),
+                                 (long)ARG(uc, 2), (long)ARG(uc, 3), (long)ARG(uc, 4),
+                                 (long)ARG(uc, 5));
+        return;
+    }
     char buf[1024];
     const char *p;
     long nr = si->si_syscall;
@@ -336,9 +350,9 @@ static void on_sigsys(int sig, siginfo_t *si, void *ctx) {
 
 static int install_filter(void) {
     static const int traps[] = TRAPS_ARCH;
+    size_t nt = NTRAPS_ARCH;
     uint64_t page = (uint64_t)(uintptr_t)uproot_sys_page;
     uint32_t hi = (uint32_t)(page >> 32), lo = (uint32_t)(page & 0xfffff000u);
-    size_t nt = NTRAPS_ARCH;
     struct sock_filter f[32];
     size_t i = 0;
 #define STMT(c, k) (f[i++] = (struct sock_filter)BPF_STMT(c, k))
@@ -350,6 +364,11 @@ static int install_filter(void) {
     STMT(BPF_ALU | BPF_AND | BPF_K, 0xfffff000u);
     JUMP(BPF_JMP | BPF_JEQ | BPF_K, lo, 0, 1);      /* not page -> 6 */
     STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+    if (g_trace) {
+        /* Trace mode: every guest syscall traps, so the handler can log it. */
+        STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP);
+        goto load;
+    }
     /* 6: syscall number dispatch. */
     STMT(BPF_LD | BPF_W | BPF_ABS, 0);
     size_t allow_at = 7 + nt;
@@ -360,6 +379,7 @@ static int install_filter(void) {
     }
     STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
     STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP);
+load:
 #undef STMT
 #undef JUMP
     struct sock_fprog prog = { .len = (unsigned short)i, .filter = f };
@@ -369,12 +389,15 @@ static int install_filter(void) {
 
 static int install_handler(void) {
     static char altstack_mem[256 * 1024];
-    stack_t ss = { .ss_sp = altstack_mem, .ss_size = sizeof altstack_mem, .ss_flags = 0 };
-    if (sigaltstack(&ss, NULL) != 0) return -1;
+    int use_alt = getenv("UPROOT_NOALTSTACK") == NULL;   /* experiment switch */
+    if (use_alt) {
+        stack_t ss = { .ss_sp = altstack_mem, .ss_size = sizeof altstack_mem, .ss_flags = 0 };
+        if (sigaltstack(&ss, NULL) != 0) return -1;
+    }
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
     sa.sa_sigaction = on_sigsys;
-    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    sa.sa_flags = SA_SIGINFO | (use_alt ? SA_ONSTACK : 0);
     sigemptyset(&sa.sa_mask);
     return sigaction(SIGSYS, &sa, NULL);
 }
@@ -389,6 +412,7 @@ int uproot_c_run(const char *lower, const char *upper, char *const argv[], char 
     g_upper = upper;
     elfexec_root = lower;
     g_debug = getenv("UPROOT_DEBUG") != NULL;
+    g_trace = getenv("UPROOT_TRACE") != NULL;
     if (install_handler() != 0) return -1;
     if (g_debug) {
         /* Confirm the handler is registered before the filter is installed. */
@@ -398,7 +422,10 @@ int uproot_c_run(const char *lower, const char *upper, char *const argv[], char 
         dbg_hex("uproot-c: SIGSYS handler=", (unsigned long)(uintptr_t)cur.sa_sigaction);
         dbg_hex("uproot-c: exempt page=", (unsigned long)(uintptr_t)uproot_sys_page);
     }
-    if (getenv("UPROOT_NOFILTER")) {
+    if (g_trace) {
+        if (install_filter() != 0) return -1;
+        u_put("uproot-c: trace mode: every guest syscall is logged before it runs\n");
+    } else if (getenv("UPROOT_NOFILTER")) {
         if (g_debug) u_put("uproot-c: UPROOT_NOFILTER set, filter skipped\n");
     } else {
         if (install_filter() != 0) return -1;
