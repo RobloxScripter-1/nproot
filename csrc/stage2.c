@@ -398,14 +398,22 @@ int uproot_c_run(const char *lower, const char *upper, char *const argv[], char 
         dbg_hex("uproot-c: SIGSYS handler=", (unsigned long)(uintptr_t)cur.sa_sigaction);
         dbg_hex("uproot-c: exempt page=", (unsigned long)(uintptr_t)uproot_sys_page);
     }
-    if (install_filter() != 0) return -1;
-    if (g_debug) u_put("uproot-c: seccomp filter installed\n");
+    if (getenv("UPROOT_NOFILTER")) {
+        if (g_debug) u_put("uproot-c: UPROOT_NOFILTER set, filter skipped\n");
+    } else {
+        if (install_filter() != 0) return -1;
+        if (g_debug) u_put("uproot-c: seccomp filter installed\n");
+    }
 
     char real[512], host[1024];
     if (guest_realpath(argv[0], real, sizeof real, 1) != 0) return -1;
     layer_find(real, host, sizeof host);
     elfexec_image_t img;
     if (elfexec_prepare(host, argv, envp, &img) < 0) return -1;
+    if (g_debug) {
+        dbg_hex("uproot-c: jump entry=", (unsigned long)img.entry);
+        dbg_hex("uproot-c: jump sp=", (unsigned long)img.sp);
+    }
     elfexec_jump(&img);
     return -1;   /* unreachable */
 }
