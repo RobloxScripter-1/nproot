@@ -4,10 +4,10 @@ Userspace syscall emulation without seccomp: every `svc #0` in a guest's
 executable segments is patched to a trampoline that enters a shared bridge,
 which calls the dispatcher. Works like uProot's SVC patching.
 
-Build (aarch64 cross):
+Build (aarch64 cross-compiler, default `aarch64-linux-gnu-gcc`):
 
-    aarch64-linux-gnu-gcc -std=gnu11 -O2 -I. -c sys.c elfexec.c svcpatch.c svcrun.c
-    aarch64-linux-gnu-gcc -std=gnu11 -O2 -o svcrun sys.o elfexec.o svcpatch.o svcrun.o
+    make                      # produces ./svcrun
+    make CROSS=aarch64-linux-gnu-gcc   # choose the compiler explicitly
 
 Run a guest root (for example an Alpine aarch64 minirootfs):
 
