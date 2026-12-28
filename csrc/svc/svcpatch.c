@@ -110,20 +110,40 @@ static volatile int g_lock;
 static void dlock(void)   { while (__sync_lock_test_and_set(&g_lock, 1)) { } }
 static void dunlock(void) { __sync_lock_release(&g_lock); }
 
+/* Guest directory behind each open descriptor (set when a directory is opened).
+ * Used to resolve openat(dirfd, "name") inside that directory. */
+#define MAXFD 256
+static char g_fdpath[MAXFD][512];
+static unsigned char g_fdset[MAXFD];
+
+static void fd_set_path(long fd, const char *canon) {
+    if (fd < 0 || fd >= MAXFD) return;
+    snprintf(g_fdpath[fd], sizeof g_fdpath[fd], "%s", canon);
+    g_fdset[fd] = 1;
+}
+static void fd_clear(long fd) {
+    if (fd >= 0 && fd < MAXFD) g_fdset[fd] = 0;
+}
+
 /* ---- guest working directory (a guest absolute path). */
 static char g_cwd[1024] = "/";
 
 /* A relative path is resolved against the guest cwd when dirfd is AT_FDCWD.
  * Other relative paths are passed through unchanged. */
 static const char *abs_arg(long dfd, const char *p, char *out, size_t n) {
-    if (p[0] == '/' || dfd != -100) return p;
-    if (strcmp(g_cwd, "/") == 0) snprintf(out, n, "/%s", p);
-    else snprintf(out, n, "%s/%s", g_cwd, p);
+    if (p[0] == '/') return p;
+    const char *base = NULL;
+    if (dfd == -100) base = g_cwd;
+    else if (dfd >= 0 && dfd < MAXFD && g_fdset[dfd]) base = g_fdpath[dfd];
+    if (!base) return p;                         /* unknown dirfd: pass through */
+    if (strcmp(base, "/") == 0) snprintf(out, n, "/%s", p);
+    else snprintf(out, n, "%s/%s", base, p);
     return out;
 }
 
 static char g_root[1024];
 static char g_upper[1024];
+
 int g_debug = 0;
 
 static uint64_t pass(uint64_t *r) {
@@ -274,18 +294,25 @@ static uint64_t do_openat(uint64_t *r) {
     int write = (r[2] & (01 | 02 | 0100 | 01000 | 02000)) != 0;   /* any write-class flag */
     const char *gp = abs_arg((long)r[0], (const char *)(uintptr_t)r[1], ab, sizeof ab);
     const char *p = xlate_f(gp, 1, write, buf, sizeof buf);
+    if (g_debug) { s_write(2, "svc openat-enter gp=", 20); s_write(2, gp, u_strlen(gp)); s_write(2, p ? " ok\n" : " NULL\n", p ? 4 : 6); }
     if (!p) return (uint64_t)(-2);
     int is_view = 0;
+    char dircanon[512] = "";
     if (!write && gp[0] == '/') {
         struct stat st;
         char canon[512];
         if (s_newfstatat(-100, p, &st, 0) == 0 && S_ISDIR(st.st_mode) &&
-            canon_guest(gp, 1, canon, sizeof canon) == 0 && make_view(canon, view, sizeof view) == 0) {
-            p = view;
-            is_view = 1;
+            canon_guest(gp, 1, canon, sizeof canon) == 0) {
+            snprintf(dircanon, sizeof dircanon, "%s", canon);
+            if (make_view(canon, view, sizeof view) == 0) {
+                p = view;
+                is_view = 1;
+            }
         }
     }
     long fd = uproot_sys_raw(56, (long)r[0], (long)p, (long)r[2], (long)r[3], 0, 0);
+    if (g_debug) { s_write(2, "svc openat ", 11); s_write(2, gp, u_strlen(gp)); s_write(2, " host=", 6); s_write(2, p, u_strlen(p)); s_write(2, "\n", 1); }
+    if (fd >= 0 && dircanon[0]) fd_set_path(fd, dircanon);
     if (is_view && fd >= 0) {
         for (int i = 0; i < MAXVIEWFD; i++) {
             if (g_vfd[i].owner == 0) {                          /* free slot */
@@ -337,12 +364,27 @@ static uint64_t do_close(uint64_t *r) {
     long mypid = uproot_sys_raw(172, 0, 0, 0, 0, 0, 0);
     int fd = (int)r[0];
     long ret = uproot_sys_raw(57, fd, 0, 0, 0, 0, 0);
+    if (ret == 0) fd_clear(fd);
     for (int i = 0; i < MAXVIEWFD; i++) {
         if (g_vfd[i].owner == mypid && g_vfd[i].fd == fd) {
             remove_view(g_vfd[i].path);
             g_vfd[i].owner = 0;
             break;
         }
+    }
+    return (uint64_t)ret;
+}
+
+static uint64_t do_dup(uint64_t *r) {
+    long ret = uproot_sys_raw(23, (long)r[0], 0, 0, 0, 0, 0);
+    if (ret >= 0 && r[0] < MAXFD && g_fdset[r[0]]) fd_set_path(ret, g_fdpath[r[0]]);
+    return (uint64_t)ret;
+}
+static uint64_t do_dup3(uint64_t *r) {
+    long ret = uproot_sys_raw(24, (long)r[0], (long)r[1], (long)r[2], 0, 0, 0);
+    if (ret >= 0) {
+        fd_clear(ret);
+        if (r[0] < MAXFD && g_fdset[r[0]]) fd_set_path(ret, g_fdpath[r[0]]);
     }
     return (uint64_t)ret;
 }
@@ -762,7 +804,7 @@ static const struct entry g_table[] = {
     { 174, do_getuid }, { 175, do_geteuid }, { 176, do_getgid }, { 177, do_getegid },
     { 144, do_zero }, { 146, do_zero }, { 159, do_zero },   /* setgid, setuid, setgroups: accepted */
     { 135, pass }, { 134, do_sigaction }, { 132, pass }, { 129, pass },   /* rt_sigprocmask, rt_sigaction, sigaltstack, kill */
-    { 260, pass }, { 24, pass }, { 25, pass }, { 59, pass }, { 23, pass },   /* wait4, dup3, fcntl, pipe2, dup */
+    { 260, pass }, { 24, do_dup3 }, { 25, pass }, { 59, pass }, { 23, do_dup },   /* wait4, dup3, fcntl, pipe2, dup */
     { 29, pass }, { 61, pass }, { 62, pass }, { 160, pass }, { 17, pass },   /* ioctl, getdents64, lseek, uname, getcwd */
     { 65, pass }, { 66, pass }, { 67, pass }, { 68, pass },   /* readv, writev, pread64, pwrite64 */
     { 43, pass }, { 44, pass }, { 46, pass }, { 98, pass }, { 101, pass }, { 115, pass },
@@ -772,7 +814,7 @@ static const struct entry g_table[] = {
 /* Handlers that touch shared state (path lookups, views, copy-up, cwd, exec).
  * The rest are pass-through or may block, and are not locked. */
 static int needs_lock(handler_t f) {
-    return f == do_close || f == do_openat || f == do_faccessat || f == do_newfstatat || f == do_readlinkat ||
+    return f == do_close || f == do_dup || f == do_dup3 || f == do_openat || f == do_faccessat || f == do_newfstatat || f == do_readlinkat ||
            f == do_statx || f == do_unlinkat || f == do_renameat || f == do_chdir ||
            f == do_getcwd || f == do_execve_r || f == do_execveat_r || f == do_clone;
 }
