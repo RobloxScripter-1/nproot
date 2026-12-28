@@ -198,12 +198,15 @@ fn main() {
     }
 
     // --image prefers namespace mode. Where user namespaces are unavailable
-    // (for example Termux on Android), it falls back to the C supervisor,
-    // which runs top-level programs under seccomp user notifications.
+    // (for example Termux on Android), it falls back to the fallback runtime:
+    // the svc runtime on aarch64, the seccomp supervisor elsewhere.
     let use_ns = o.ns && !(o.image.is_some() && !ns::available());
     if o.ns && !use_ns {
-        eprintln!("uproot-rs: user namespaces unavailable; using the uproot-c supervisor");
+        eprintln!("uproot-rs: user namespaces unavailable; using the fallback runtime");
         if let Some(root) = lowers.first() {
+            #[cfg(target_arch = "aarch64")]
+            cruntime::run_svc(root, &upper, &o.cmd_args);
+            #[cfg(not(target_arch = "aarch64"))]
             cruntime::run_supervisor(root, &upper, &o.cmd_args);
         }
         eprintln!("uproot-rs: --image needs a lower layer");
