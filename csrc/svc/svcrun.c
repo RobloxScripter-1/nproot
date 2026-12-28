@@ -1,3 +1,6 @@
+/* svc runtime entry for uproot-rs (aarch64) and the standalone svcrun tool.
+ * uproot_svc_run() is the library entry point; svcrun's main() is built only
+ * with -DUPROOT_SVC_STANDALONE. */
 #define _GNU_SOURCE
 #include "elfexec.h"
 #include "sys.h"
@@ -8,6 +11,29 @@
 int svc_patch_image(const char *path, uint64_t base);
 void uproot_set_layers(const char *root, const char *upper);
 extern char **environ;
+
+/* Entry point for uproot-rs (aarch64). Runs guest argv[0] (a guest path) under
+ * the root `lower` with writes in `upper`. Does not return on success. */
+int uproot_svc_run(const char *lower, const char *upper, char *const argv[]) {
+    /* Termux's preload is not inside the root and would stop the guest's loader. */
+    unsetenv("LD_PRELOAD");
+    uproot_set_layers(lower, upper);
+    elfexec_root = lower;
+    char host[1200];
+    snprintf(host, sizeof host, "%s%s", lower, argv[0]);     /* guest path -> host path */
+    elfexec_image_t img;
+    if (elfexec_prepare(host, argv, environ, &img) < 0) return -1;
+    if (svc_patch_image(host, img.base) < 0) return -1;
+    if (img.interp_base) {
+        char ipath[1200];
+        snprintf(ipath, sizeof ipath, "%s%s", lower, elfexec_interp_name);
+        if (svc_patch_image(ipath, img.interp_base) < 0) return -1;
+    }
+    elfexec_jump(&img);
+    return -1;
+}
+
+#ifdef UPROOT_SVC_STANDALONE
 int main(int argc, char **argv) {
     if (argc < 2) { fprintf(stderr, "usage: svcrun PROGRAM [ARGS]\n"); return 2; }
     const char *root = getenv("UPROOT_LOWER");
@@ -38,3 +64,4 @@ int main(int argc, char **argv) {
     elfexec_jump(&img);
     return 1;
 }
+#endif
