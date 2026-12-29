@@ -344,6 +344,31 @@ static uint64_t do_readlinkat(uint64_t *r) {
     if (!p) return (uint64_t)(-2);
     return (uint64_t)uproot_sys_raw(78, (long)r[0], (long)p, (long)r[2], (long)r[3], 0, 0);
 }
+/* Libraries (libc.so and others) are mapped by the dynamic loader after it has
+ * started. Whenever a region becomes executable (mmap or mprotect with PROT_EXEC),
+ * patch its svc sites too. Already-patched sites are not svc, so this is idempotent. */
+#define PROT_EXEC_ 4
+static void patch_exec_region(uint64_t addr, uint64_t len) {
+    if (len == 0) return;
+    (void)patch_range(addr & ~3ULL, addr + len, addr + len);
+}
+static uint64_t do_mmap(uint64_t *r) {
+    long ret = uproot_sys_raw(222, (long)r[0], (long)r[1], (long)r[2], (long)r[3], (long)r[4], (long)r[5]);
+    if (ret <= 0 || !((long)r[2] & PROT_EXEC_)) return (uint64_t)ret;
+    uint64_t len = r[1];
+    if ((long)r[4] >= 0) {
+        /* File mapping: never scan past the end of the file (that faults with SIGBUS). */
+        struct stat st;
+        if (uproot_sys_raw(79, (long)r[4], (long)"", (long)&st, 0x1000 /* AT_EMPTY_PATH */, 0, 0) != 0)
+            return (uint64_t)ret;
+        int64_t avail = (int64_t)st.st_size - (int64_t)r[5];
+        if (avail <= 0) return (uint64_t)ret;
+        uint64_t cap = ((uint64_t)avail + 0xfffULL) & ~0xfffULL;
+        if (len > cap) len = cap;
+    }
+    patch_exec_region((uint64_t)ret, len);
+    return (uint64_t)ret;
+}
 static uint64_t do_brk(uint64_t *r) {
     (void)r;
     return (uint64_t)(-ENOMEM_);    /* glibc falls back to mmap */
@@ -783,7 +808,7 @@ static const struct entry g_table[] = {
     { 93,  do_exit },          /* exit */
     { 94,  do_exit },          /* exit_group */
     { 396, do_enosys },        /* not used by glibc startup; answer ENOSYS */
-    { 222, pass }, { 226, pass }, { 215, pass },   /* mmap, mprotect, munmap */
+    { 222, do_mmap }, { 226, pass }, { 215, pass },   /* mmap, mprotect, munmap */
     { 80,  pass }, { 57,  pass }, { 63,  pass },   /* fstat, close, read */
     { 64,  pass }, { 96,  pass }, { 99,  pass },   /* write, set_tid_address, set_robust_list */
     { 261, pass }, { 278, pass },                  /* prlimit64, getrandom */
@@ -808,13 +833,21 @@ static const struct entry g_table[] = {
     { 29, pass }, { 61, pass }, { 62, pass }, { 160, pass }, { 17, pass },   /* ioctl, getdents64, lseek, uname, getcwd */
     { 65, pass }, { 66, pass }, { 67, pass }, { 68, pass },   /* readv, writev, pread64, pwrite64 */
     { 43, pass }, { 44, pass }, { 46, pass }, { 98, pass }, { 101, pass }, { 115, pass },
-    { 124, pass }, { 233, pass }, { 226, pass }, { 22, pass }, { 73, pass },   /* statfs, fstatfs, ftruncate, futex, nanosleep, ... */
+    { 124, pass }, { 233, pass }, { 22, pass }, { 73, pass },   /* statfs, fstatfs, ftruncate, futex, nanosleep, ... */
+    /* Non-path calls libc makes: timers, process groups, scheduling, misc. */
+    { 102, pass }, { 103, pass },                   /* getitimer, setitimer (alarm) */
+    { 122, pass }, { 123, pass },                   /* sched_setaffinity, sched_getaffinity */
+    { 133, pass }, { 136, pass }, { 137, pass },    /* rt_sigsuspend, rt_sigpending, rt_sigtimedwait */
+    { 153, pass }, { 154, pass }, { 155, pass }, { 156, pass }, { 157, pass }, { 158, pass },
+    { 165, pass }, { 166, pass }, { 179, pass },    /* times, setpgid, getpgid, getsid, setsid, getgroups, getrusage, umask, sysinfo */
+    { 19, pass }, { 216, pass }, { 228, pass }, { 229, pass }, { 232, pass },   /* eventfd2, mremap, mlock, munlock, mincore */
+    { 72, pass }, { 82, pass }, { 83, pass }, { 283, pass },   /* pselect6, fsync, fdatasync, membarrier */
 };
 
 /* Handlers that touch shared state (path lookups, views, copy-up, cwd, exec).
  * The rest are pass-through or may block, and are not locked. */
 static int needs_lock(handler_t f) {
-    return f == do_close || f == do_dup || f == do_dup3 || f == do_openat || f == do_faccessat || f == do_newfstatat || f == do_readlinkat ||
+    return f == do_mmap || f == do_close || f == do_dup || f == do_dup3 || f == do_openat || f == do_faccessat || f == do_newfstatat || f == do_readlinkat ||
            f == do_statx || f == do_unlinkat || f == do_renameat || f == do_chdir ||
            f == do_getcwd || f == do_execve_r || f == do_execveat_r || f == do_clone;
 }
