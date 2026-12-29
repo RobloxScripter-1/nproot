@@ -18,6 +18,65 @@ long uproot_clone_thread(long flags, long newsp, long ptid, long tls, long ctid)
 static int canon_guest(const char *guest, int follow, char *out, size_t n);
 static const char *xlate_f(const char *guest, int follow, int write, char *buf, size_t n);
 
+#include <stdarg.h>
+
+/* ---- debug logging. UPROOT_SVC_DEBUG selects the level (any non-number = 1):
+ *   1  every system call (name, pid/tid, args, result), exec, clone, signals, init
+ *   2  path translations, symlink steps, views, opens
+ *   3  patching: each executable region and its svc sites, mmap decisions */
+static int g_dbg = 0;
+
+static void lg(int lvl, const char *fmt, ...) {
+    if (g_dbg < lvl) return;
+    char b[512];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(b, sizeof b, fmt, ap);
+    va_end(ap);
+    if (n > 0) s_write(2, b, (size_t)(n < (int)sizeof b ? n : (int)sizeof b - 1));
+}
+
+static int dbg_level_from_env(void) {
+    const char *v = getenv("UPROOT_SVC_DEBUG");
+    if (!v || !*v) return 0;
+    int n = 0, digits = 1;
+    for (const char *p = v; *p; p++) {
+        if (*p < '0' || *p > '9') { digits = 0; break; }
+        n = n * 10 + (*p - '0');
+    }
+    if (!digits) return 1;
+    return n > 3 ? 3 : n;
+}
+
+static const struct { long nr; const char *name; } g_sysnames[] = {
+    {17,"getcwd"},{19,"eventfd2"},{23,"dup"},{24,"dup3"},{25,"fcntl"},{29,"ioctl"},
+    {35,"unlinkat"},{38,"renameat"},{43,"statfs"},{44,"fstatfs"},{46,"ftruncate"},
+    {48,"faccessat"},{49,"chdir"},{56,"openat"},{57,"close"},{59,"pipe2"},{61,"getdents64"},
+    {62,"lseek"},{63,"read"},{64,"write"},{65,"readv"},{66,"writev"},{67,"pread64"},
+    {68,"pwrite64"},{72,"pselect6"},{73,"ppoll"},{78,"readlinkat"},{79,"newfstatat"},
+    {80,"fstat"},{82,"fsync"},{83,"fdatasync"},{93,"exit"},{94,"exit_group"},
+    {96,"set_tid_address"},{98,"futex"},{99,"set_robust_list"},{101,"nanosleep"},
+    {102,"getitimer"},{103,"setitimer"},{113,"clock_gettime"},{114,"clock_getres"},
+    {115,"clock_nanosleep"},{122,"sched_setaffinity"},{123,"sched_getaffinity"},
+    {124,"sched_yield"},{129,"kill"},{132,"sigaltstack"},{133,"rt_sigsuspend"},
+    {134,"rt_sigaction"},{135,"rt_sigprocmask"},{136,"rt_sigpending"},
+    {137,"rt_sigtimedwait"},{139,"rt_sigreturn"},{144,"setgid"},{146,"setuid"},
+    {153,"times"},{154,"setpgid"},{155,"getpgid"},{156,"getsid"},{157,"setsid"},
+    {158,"getgroups"},{159,"setgroups"},{160,"uname"},{165,"getrusage"},{166,"umask"},
+    {172,"getpid"},{173,"getppid"},{174,"getuid"},{175,"geteuid"},{176,"getgid"},
+    {177,"getegid"},{178,"gettid"},{179,"sysinfo"},{214,"brk"},{215,"munmap"},
+    {216,"mremap"},{220,"clone"},{221,"execve"},{222,"mmap"},{226,"mprotect"},
+    {228,"mlock"},{229,"munlock"},{232,"mincore"},{233,"madvise"},{260,"wait4"},
+    {261,"prlimit64"},{276,"renameat2"},{278,"getrandom"},{281,"execveat"},
+    {283,"membarrier"},{291,"statx"},{439,"faccessat2"},
+};
+
+static const char *sysname(long nr) {
+    for (size_t i = 0; i < sizeof g_sysnames / sizeof g_sysnames[0]; i++)
+        if (g_sysnames[i].nr == nr) return g_sysnames[i].name;
+    return "?";
+}
+
 #define SVC0   0xd4000001u
 #define TRAMP  48u                  /* bytes per trampoline */
 
@@ -72,6 +131,8 @@ static int patch_range(uint64_t lo, uint64_t hi, uint64_t hint_end) {
         if (s_mprotect((void *)page, 4096, PROT_READ | PROT_EXEC) != 0) return -1;
         k++;
     }
+    lg(3, "[patch] region [%#lx,%#lx) svc sites=%d trampolines at %#lx\n", (unsigned long)lo,
+       (unsigned long)hi, (int)nsites, (unsigned long)(uintptr_t)tbase);
     return (int)nsites;
 }
 
@@ -144,7 +205,6 @@ static const char *abs_arg(long dfd, const char *p, char *out, size_t n) {
 static char g_root[1024];
 static char g_upper[1024];
 
-int g_debug = 0;
 
 static uint64_t pass(uint64_t *r) {
     return (uint64_t)uproot_sys_raw((long)r[8], (long)r[0], (long)r[1], (long)r[2],
@@ -262,16 +322,7 @@ static int make_view(const char *canon, char *view, size_t vn) {
     snprintf(low, sizeof low, "%s%s", g_root, canon);
     list_host_dir(up, 1);     /* upper first: its names win, its whiteouts hide root names */
     list_host_dir(low, 0);
-    if (g_debug) {
-        char m[96]; int k = 0; const char *pre = "svc view names=";
-        while (pre[k]) { m[k] = pre[k]; k++; }
-        char d[16]; int n = 0; int v = g_nnames;
-        do { d[n++] = (char)('0' + v % 10); v /= 10; } while (v && n < 10);
-        while (n) m[k++] = d[--n];
-        m[k++] = ' '; m[k++] = '('; for (int i = 0; canon[i] && k < 90; i++) m[k++] = canon[i];
-        m[k++] = ')'; m[k++] = '\n';
-        s_write(2, m, (size_t)k);
-    }
+    lg(2, "[view] %s: %d entries (upper+root, whiteouts applied)\n", canon, g_nnames);
     snprintf(view, vn, "%s/.uproot-views", g_upper);
     s_mkdirat(-100, view, 0755);
 
@@ -294,7 +345,6 @@ static uint64_t do_openat(uint64_t *r) {
     int write = (r[2] & (01 | 02 | 0100 | 01000 | 02000)) != 0;   /* any write-class flag */
     const char *gp = abs_arg((long)r[0], (const char *)(uintptr_t)r[1], ab, sizeof ab);
     const char *p = xlate_f(gp, 1, write, buf, sizeof buf);
-    if (g_debug) { s_write(2, "svc openat-enter gp=", 20); s_write(2, gp, u_strlen(gp)); s_write(2, p ? " ok\n" : " NULL\n", p ? 4 : 6); }
     if (!p) return (uint64_t)(-2);
     int is_view = 0;
     char dircanon[512] = "";
@@ -311,7 +361,8 @@ static uint64_t do_openat(uint64_t *r) {
         }
     }
     long fd = uproot_sys_raw(56, (long)r[0], (long)p, (long)r[2], (long)r[3], 0, 0);
-    if (g_debug) { s_write(2, "svc openat ", 11); s_write(2, gp, u_strlen(gp)); s_write(2, " host=", 6); s_write(2, p, u_strlen(p)); s_write(2, "\n", 1); }
+    lg(2, "[open] %s flags=%#lx -> fd=%ld host=%s%s\n", gp, (unsigned long)r[2], fd, p,
+       is_view ? " (view)" : "");
     if (fd >= 0 && dircanon[0]) fd_set_path(fd, dircanon);
     if (is_view && fd >= 0) {
         for (int i = 0; i < MAXVIEWFD; i++) {
@@ -366,6 +417,7 @@ static uint64_t do_mmap(uint64_t *r) {
         uint64_t cap = ((uint64_t)avail + 0xfffULL) & ~0xfffULL;
         if (len > cap) len = cap;
     }
+    lg(3, "[mmap] exec region at %#lx len=%#lx fd=%ld\n", (unsigned long)ret, (unsigned long)len, (long)r[4]);
     patch_exec_region((uint64_t)ret, len);
     return (uint64_t)ret;
 }
@@ -487,6 +539,7 @@ static int canon_guest(const char *guest, int follow, char *out, size_t n) {
         long r = s_readlinkat(-100, host, target, sizeof target - 1);
         if (r <= 0) return -1;
         target[r] = 0;
+        lg(2, "[link] %s -> %s\n", cur, target);
         char next[512];
         if (target[0] == '/') snprintf(next, sizeof next, "%s", target);
         else {
@@ -555,6 +608,7 @@ static const char *xlate_f(const char *guest, int follow, int write, char *buf, 
     } else {
         layer_host(canon, buf, n);
     }
+    lg(2, "[path] %s (follow=%d write=%d) -> %s\n", guest, follow, write, buf);
     return buf;
 }
 
@@ -599,11 +653,11 @@ static void reset_guest_signals(void) {
 /* execve: replace the program in this process. Only returns on failure. */
 static uint64_t do_execve(const char *guest, char **argv, char **envp) {
     elfexec_image_t img;
+    lg(1, "[exec] %s argv0=%s\n", guest, (argv && argv[0]) ? argv[0] : "(none)");
     dunlock();                                  /* the dispatcher's lock; released before the jump */
     reset_guest_signals();
-    if (g_debug) { s_write(2, "svc execve ", 11); s_write(2, guest, u_strlen(guest)); s_write(2, "\n", 1); }
     if (load_program(guest, argv, envp, &img) < 0) {
-        if (g_debug) s_write(2, "svc execve failed\n", 19);
+        lg(1, "[exec] failed: %s\n", guest);
         return (uint64_t)(-2);   /* -ENOENT */
     }
     elfexec_jump(&img);
@@ -636,16 +690,16 @@ static uint64_t do_clone(uint64_t *r) {
         return (uint64_t)uproot_clone_thread((long)flags, (long)fb, (long)r[2],
                                              (long)r[3], (long)r[4]);
     }
-    if (g_debug) { s_write(2, "svc clone flags ", 16); char d[20]; int k=0; uint64_t v=flags; do{d[k++]=(char)('0'+v%10);v/=10;}while(v&&k<19); while(k) s_write(2,&d[--k],1); s_write(2,"\n",1); }
     /* A vfork-style request (CLONE_VM) passes the stack the parent is using.
      * As a copy the child must keep its own stack, so the given pointer is dropped. */
     uint64_t stack = r[1];
     if (flags & CLONE_VM_) stack = 0;
+    lg(1, "[clone] flags=%#lx stack=%#lx ptid=%#lx tls=%#lx ctid=%#lx\n", (unsigned long)flags,
+       (unsigned long)r[1], (unsigned long)r[2], (unsigned long)r[3], (unsigned long)r[4]);
     flags &= ~(CLONE_VM_ | CLONE_VFORK_);
-    if (g_debug) s_write(2, "svc clone\n", 10);
     long ret = uproot_sys_raw(220, (long)flags, (long)stack, (long)r[2],
                               (long)r[3], (long)r[4], 0);
-    if (g_debug) { if (ret == 0) s_write(2, "svc clone: child\n", 17); else s_write(2, "svc clone: parent\n", 18); }
+    lg(1, "[clone] returned %ld (%s)\n", ret, ret == 0 ? "child" : "parent");
     return (uint64_t)ret;
 }
 
@@ -716,27 +770,9 @@ static uint64_t do_renameat(uint64_t *r) {
  * saved ucontext (mcontext starts 128 + 40 bytes into the rt_sigframe) and
  * resume there, instead of returning through the bridge. */
 static uint64_t do_sigreturn(uint64_t *r) {
-    if (g_debug) {
-        long pid = uproot_sys_raw(172, 0, 0, 0, 0, 0, 0);
-        char d[24]; int k = 0; long v = pid;
-        do { d[k++] = (char)('0' + v % 10); v /= 10; } while (v && k < 20);
-        s_write(2, "svc sigreturn pid=", 18);
-        while (k) s_write(2, &d[--k], 1);
-        int signo = *(const int *)((const uint8_t *)r + 256);
-        for (int w = 0; w < 6; w++) {
-            uint64_t q = *(const uint64_t *)((const uint8_t *)r + 256 + 8 * w);
-            char h[20]; int hk = 0;
-            for (int b = 60; b >= 0; b -= 4) h[hk++] = "0123456789abcdef"[(q >> b) & 15];
-            s_write(2, " ", 1); s_write(2, h, 16);
-        }
-        s_write(2, "\n", 1);
-        char e[8]; int m = 0; int sv = signo;
-        do { e[m++] = (char)('0' + sv % 10); sv /= 10; } while (sv && m < 6);
-        s_write(2, " signo=", 7);
-        while (m) s_write(2, &e[--m], 1);
-        s_write(2, "\n", 1);
-    }
     const uint64_t *ctx = (const uint64_t *)((uint8_t *)r + 256 + 128 + 40 + 8);
+    lg(1, "[sig] sigreturn signo=%d pc=%#lx sp=%#lx\n", *(const int *)((const uint8_t *)r + 256),
+       (unsigned long)ctx[32], (unsigned long)ctx[31]);
     uproot_resume(ctx);
     return 0;
 }
@@ -751,17 +787,10 @@ static uint64_t do_statx(uint64_t *r) {
 
 /* Identity and credential calls: the guest keeps the runtime's credentials. */
 static uint64_t do_sigaction(uint64_t *r) {
-    if (g_debug && r[1]) {
+    if (r[1]) {
         const uint64_t *a = (const uint64_t *)(uintptr_t)r[1];
-        char m[96]; int k = 0; const char *pre = "svc sigaction sig=";
-        while (pre[k]) { m[k] = pre[k]; k++; }
-        char d[24]; int n = 0; uint64_t v = r[0];
-        do { d[n++] = (char)('0' + v % 10); v /= 10; } while (v && n < 20);
-        while (n) m[k++] = d[--n];
-        const char *f = " flags=0x"; for (int i = 0; f[i]; i++) m[k++] = f[i];
-        for (int b = 28; b >= 0; b -= 4) m[k++] = "0123456789abcdef"[(a[1] >> b) & 15];
-        m[k++] = '\n';
-        s_write(2, m, (size_t)k);
+        lg(1, "[sig] sigaction sig=%ld handler=%#lx flags=%#lx\n", (long)r[0],
+           (unsigned long)a[0], (unsigned long)a[1]);
     }
     /* SIGCHLD: the guest's handler is accepted but not installed in the kernel.
      * wait4 reports child exits without it, and delivering the signal into the
@@ -854,20 +883,11 @@ static int needs_lock(handler_t f) {
 
 void uproot_dispatch(uint64_t *regs) {
     uint64_t nr = regs[8];
-    if (g_debug) {
-        char m[48]; int k = 0;
-        const char *pre = "svc nr=";
-        while (pre[k]) { m[k] = pre[k]; k++; }
-        char d[24]; int n = 0; uint64_t v = nr;
-        do { d[n++] = (char)('0' + v % 10); v /= 10; } while (v && n < 20);
-        while (n) m[k++] = d[--n];
-        m[k++] = ' '; m[k++] = 'p'; m[k++] = 'c';
+    if (g_dbg >= 1) {
         long pid = uproot_sys_raw(172, 0, 0, 0, 0, 0, 0);
-        n = 0; v = (uint64_t)pid;
-        do { d[n++] = (char)('0' + v % 10); v /= 10; } while (v && n < 20);
-        while (n) m[k++] = d[--n];
-        m[k++] = '\n';
-        s_write(2, m, (size_t)k);
+        long tid = uproot_sys_raw(178, 0, 0, 0, 0, 0, 0);
+        lg(1, "[sys] %s(%ld) pid=%ld tid=%ld a=(%#lx,%#lx,%#lx)\n", sysname((long)nr), (long)nr,
+           pid, tid, (unsigned long)regs[0], (unsigned long)regs[1], (unsigned long)regs[2]);
     }
     for (size_t i = 0; i < sizeof g_table / sizeof g_table[0]; i++) {
         if (g_table[i].nr == nr) {
@@ -875,27 +895,20 @@ void uproot_dispatch(uint64_t *regs) {
             if (lk) dlock();
             regs[0] = g_table[i].fn(regs);
             if (lk) dunlock();
+            lg(1, "[sys] %s -> %ld\n", sysname((long)nr), (long)regs[0]);
             return;
         }
     }
-    if (g_debug) {
-        char msg[64]; int k = 0;
-        const char *pre = "svc unhandled nr=";
-        while (pre[k]) { msg[k] = pre[k]; k++; }
-        char d[24]; int n = 0; uint64_t v = nr;
-        do { d[n++] = (char)('0' + v % 10); v /= 10; } while (v && n < 20);
-        while (n) msg[k++] = d[--n];
-        msg[k++] = '\n';
-        s_write(2, msg, (size_t)k);
-    }
+    lg(1, "[sys] unhandled %s(%ld): returning ENOSYS\n", sysname((long)nr), (long)nr);
     regs[0] = (uint64_t)(-ENOSYS_);
 }
 
 /* Set the root used for path translation (called before the program starts). */
 void uproot_set_layers(const char *root, const char *upper) {
-    g_debug = getenv("UPROOT_SVC_DEBUG") != NULL;
+    g_dbg = dbg_level_from_env();
     snprintf(g_root, sizeof g_root, "%s", root);
     snprintf(g_upper, sizeof g_upper, "%s", upper);
+    lg(1, "[init] root=%s upper=%s debug=%d\n", g_root, g_upper, g_dbg);
 }
 
 __asm__(
