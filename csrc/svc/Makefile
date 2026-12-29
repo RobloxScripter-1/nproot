@@ -4,6 +4,9 @@ CFLAGS  ?= -std=gnu11 -O2 -Wall -Wextra -I. -include compat.h
 SRCS     = sys.c elfexec.c svcpatch.c svcrun.c
 OBJS     = $(SRCS:.c=.o)
 
+# svcrun.c provides uproot_svc_run() for uproot-rs; its main() is the standalone tool.
+svcrun.o: CFLAGS += -DUPROOT_SVC_STANDALONE
+
 svcrun: $(OBJS)
 	$(CROSS) -std=gnu11 -O2 -o $@ $(OBJS)
 
