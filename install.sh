@@ -1,13 +1,14 @@
 #!/bin/sh
-# Install the newest stable uproot-rs release for this machine. The C runtime
-# is built into uproot-rs, so there is one binary to install.
+# Install uproot-rs and svcrun from a release for this machine.
 #
 #   curl -fsSL https://raw.githubusercontent.com/RobloxScripter-1/nproot/main/install.sh | sh
 #
 # Installs to ~/.local/bin unless UPROOT_DIR is set. Tags containing "beta"
 # are never installed unless you name one with UPROOT_TAG, for example:
 #
-#   UPROOT_TAG=v0.110-beta9 sh install.sh
+#   UPROOT_TAG=v0.110-beta19 sh install.sh
+#
+# Any older uproot-rs or svcrun in the install directory is removed first.
 set -eu
 
 REPO="RobloxScripter-1/nproot"
@@ -63,14 +64,35 @@ else
   echo "latest stable release with a $arch build: $tag"
 fi
 
+mkdir -p "$DEST"
+
+# Remove the old binaries before installing the new ones.
+for old in uproot-rs svcrun; do
+  if [ -e "$DEST/$old" ]; then
+    rm -f "$DEST/$old"
+    echo "removed old $DEST/$old"
+  fi
+done
+
 echo "downloading $url"
 curl -fsSL "$url" -o "$tmp/uproot.tar.gz" || fail "download failed"
 tar xzf "$tmp/uproot.tar.gz" -C "$tmp" || fail "unpack failed"
 [ -f "$tmp/uproot-rs" ] || fail "archive does not contain uproot-rs"
-
-mkdir -p "$DEST"
 install -m 755 "$tmp/uproot-rs" "$DEST/uproot-rs"
 echo "installed $DEST/uproot-rs"
+
+# svcrun ships as a separate asset (aarch64 only, statically linked).
+if [ "$arch" = "aarch64" ]; then
+  svc_url="https://github.com/$REPO/releases/download/$tag/svcrun-$tag-aarch64.tar.gz"
+  if curl -fsSL "$svc_url" -o "$tmp/svcrun.tar.gz" 2>/dev/null \
+     && tar xzf "$tmp/svcrun.tar.gz" -C "$tmp" 2>/dev/null \
+     && [ -f "$tmp/svcrun" ]; then
+    install -m 755 "$tmp/svcrun" "$DEST/svcrun"
+    echo "installed $DEST/svcrun"
+  else
+    echo "note: release $tag has no svcrun build"
+  fi
+fi
 
 case ":$PATH:" in
   *":$DEST:"*) ;;
