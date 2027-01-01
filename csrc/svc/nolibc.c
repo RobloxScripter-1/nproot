@@ -89,6 +89,15 @@ char *getenv(const char *name) {
         if (strncmp(*e, name, n) == 0 && (*e)[n] == '=') return *e + n + 1;
     return NULL;
 }
+int unsetenv(const char *name) {
+    if (!environ) return 0;
+    size_t n = strlen(name);
+    char **w = environ;
+    for (char **r = environ; *r; r++)
+        if (!(strncmp(*r, name, n) == 0 && (*r)[n] == '=')) *w++ = *r;
+    *w = NULL;
+    return 0;
+}
 int mkdir(const char *path, mode_t mode) {
     long r = uproot_sys_raw(34, -100, (long)path, (long)mode, 0, 0, 0);   /* mkdirat */
     if (r < 0) return -1;
