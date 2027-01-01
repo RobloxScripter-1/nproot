@@ -42,18 +42,24 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install aarch64 cross compiler
         run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu
-      - name: Build svcrun (aarch64)
+      - name: Build svcrun (aarch64, static glibc) and svcrun-nolibc (aarch64, no glibc)
         working-directory: csrc/svc
-        run: make CROSS=aarch64-linux-gnu-gcc
+        run: |
+          make CROSS=aarch64-linux-gnu-gcc
+          make nolibc CROSS=aarch64-linux-gnu-gcc
       - name: Package
         run: |
           mkdir -p dist
           cp csrc/svc/svcrun dist/svcrun
           tar -C dist -czf svcrun-${{ github.ref_name }}-aarch64.tar.gz svcrun
+          cp csrc/svc/svcrun-nolibc dist/svcrun-nolibc
+          tar -C dist -czf svcrun-nolibc-${{ github.ref_name }}-aarch64.tar.gz svcrun-nolibc
       - name: Attach to release
         uses: softprops/action-gh-release@v2
         with:
-          files: svcrun-*.tar.gz
+          files: |
+            svcrun-*.tar.gz
+            svcrun-nolibc-*.tar.gz
           prerelease: true
           fail_on_unmatched_files: true
         env:
